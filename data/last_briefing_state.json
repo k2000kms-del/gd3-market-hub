@@ -2,10 +2,8 @@
   "last_elite_post_id": "elite_instructor/11150",
   "last_spin_post_id": "trading_spin/81632",
   "last_saja_post_id": "SAJAnote/13885",
-  "last_morning_date": "20261127",
-  "sent_jumping_codes": [
-    "108490"
-  ],
+  "last_morning_date": "20261201",
+  "sent_jumping_codes": [],
   "last_closing_date": "20261130",
   "recent_urgent_alerts": [
     {
@@ -41,7 +39,7 @@
       "channel": "globaletfi"
     }
   ],
-  "last_desk_0700_date": "20261127",
+  "last_desk_0700_date": "20261201",
   "last_desk_1733_date": "20261127",
   "sent_stop_loss_date": "20261130",
   "sent_stop_loss_codes": [
