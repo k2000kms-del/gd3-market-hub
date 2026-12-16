@@ -120,7 +120,7 @@ tot_pct = ((tot_eval - tot_entry) / tot_entry * 100) if tot_entry > 0 else 0.0
 sum_path = os.path.join(base_dir, 'data', 'df_market_summary.csv')
 in_path = os.path.join(base_dir, 'data', 'df_supply_intraday.csv')
 mkt_lines = []
-fx_val = "1,344원선"
+fx_val = None
 
 if os.path.exists(sum_path):
     try:
@@ -140,12 +140,14 @@ if os.path.exists(sum_path):
     except Exception as e:
         print(f"DEBUG: 시장 요약 집계 오류: {e}")
 
+if fx_val:
+    mkt_lines.append(f"└ <b>원/달러</b>: {fx_val}")
 mkt_text = "\n".join(mkt_lines) if mkt_lines else "코스피/코스닥 정규장 마감 완료"
 
 # 6. 장 후반 외인 수급 가속도 & 선물 기류
 late_diff = 0
-late_trend_str = "장 마감까지 외국인 현·선물 매도세 유지"
-fut_impact_str = "내일 08:45 선물 개장 직후 베이시스(선물-현물 스프레드) 상방 전환 여부 필수 확인"
+late_trend_str = "장 후반 외인 수급 데이터 없음"
+fut_impact_str = "내일 08:45 선물 개장 직후 베이시스(선물-현물 스프레드) 방향만 확인"
 
 if os.path.exists(in_path):
     try:
@@ -161,76 +163,61 @@ if os.path.exists(in_path):
                 
                 if late_diff > 500:
                     late_trend_str = f"🚀 <b>장 후반 외인 순매수 급증 (+{late_diff:,}억 환매수 유입)</b>"
-                    fut_impact_str = "장 마감 직전 외인 숏커버링 유입으로 <b>내일 시초가 갭상승 반등 가능성 우세 (+65%)</b>"
+                    fut_impact_str = "장 마감 직전 외인 숏커버링 유입 → <b>시초가 갭 추격 금지, 09:30 눌림 확인</b>"
                 elif late_diff < -500:
                     late_trend_str = f"⚠️ <b>장 후반 외인 투매 확대 ({late_diff:,}억 추가 출회)</b>"
-                    fut_impact_str = "마감 직전 차익 매물 집중으로 <b>내일 시초가 갭하락 하방 압력 경계 필요</b>"
+                    fut_impact_str = "마감 직전 차익 매물 집중 → <b>시초가 투매 동참 금지, 지지 확인 후 대응</b>"
                 else:
                     late_trend_str = f"⚖️ <b>장 후반 외인 수급 중립/관망 ({late_diff:+,}억)</b>"
-                    fut_impact_str = "미국 야간 선물 및 환율 흐름에 연동되어 <b>내일 시초가 보합권 출발 유력</b>"
+                    fut_impact_str = "수급 중립 → <b>방향 확인 전 신규 진입 자제</b>"
     except Exception as e:
         print(f"DEBUG: 일중 수급 분석 오류: {e}")
 
 fut_text = (
     f"├ <b>장 후반(14:00~15:30) 수급 기류</b>: {late_trend_str}\n"
-    f"├ <b>원/달러 환율 (FX)</b>: {fx_val} (환율 안정세)\n"
     f"└ 💡 <b>선물/수급 핵심 시사점</b>: {fut_impact_str}"
 )
 
-# 7. 주도 섹터
-sec_text = "반도체/AI 및 2차전지/바이오 순환매 지속"
+# 7. 주도 섹터 (퀀트풀 실측 강도 + 수급 집중 주도주)
+sec_lines = []
+try:
+    _sec_now = tn._compute_sector_strength(3)
+    if _sec_now.get('up'):
+        sec_lines.append("🔺 " + " · ".join(f"{n} {tn._fmt_change(v)}" for n, v in _sec_now['up']))
+    if _sec_now.get('down'):
+        sec_lines.append("🔻 " + " · ".join(f"{n} {tn._fmt_change(v)}" for n, v in _sec_now['down']))
+except Exception:
+    pass
 hd_path = os.path.join(base_dir, 'data', 'df_high_density.csv')
 if os.path.exists(hd_path):
     try:
         df_hd_tmp = pd.read_csv(hd_path)
         if not df_hd_tmp.empty and 'Name' in df_hd_tmp.columns:
             top_lead = df_hd_tmp.head(4)['Name'].tolist()
-            sec_text = f"├ <b>수급 집중 주도주</b>: {', '.join(top_lead)}\n└ 💡 주도주 중심 자금 쏠림 현상 심화 (개별 테마주 선별 대응 필요)"
+            sec_lines.append(f"• 수급 집중: {', '.join(top_lead)}")
     except Exception:
         pass
+sec_text = "\n".join(sec_lines) if sec_lines else "· 섹터 판정 데이터 없음"
 
-# 8. 내일 시초가 시나리오 & 포트폴리오 핀포인트 액션
+# 8. 내일 시초가 대응 (확률·갭폭 단정 없이 수급 기준만 제시)
 if late_diff < -500:
-    open_forecast = "🔻 <b>[내일 시초가]</b>: <b>갭하락 출발 유력 (-0.4%~-0.8%)</b> (오늘 마감 투매 여파)"
-    open_guide = "   ⏱️ <b>09:00~09:20 [패닉 투매 금지]</b>: 시초가 15분간 관망, 전일 저점 지지 및 09:20 이후 외인 선물 순매수 전환 확인 시에만 대응"
+    open_forecast = "🔻 <b>[내일 시초가]</b>: <b>장 후반 외인 매도 우위</b> → 갭하락 시 투매 동참 금지"
+    open_guide = "   ⏱️ <b>09:00~09:20 [패닉 투매 금지]</b>: 시초가 15분 관망, 전일 저점 지지 + 09:20 이후 외인 선물 순매수 전환 확인 시 대응"
 elif late_diff > 500:
-    open_forecast = "🔺 <b>[내일 시초가]</b>: <b>갭상승 출발 유력 (+0.5%~+1.0%)</b> (외인 숏커버링 유입)"
-    open_guide = "   ⏱️ <b>09:00~09:15 [추격매수 금지]</b>: 갭상승 후 차익 매물 윗꼬리 주의. 시초가 추격매수 절대 금지, 보유 수익주 분할 익절"
+    open_forecast = "🔺 <b>[내일 시초가]</b>: <b>장 후반 외인 매수 우위</b> → 갭상승 시 추격 금지"
+    open_guide = "   ⏱️ <b>09:00~09:15 [추격매수 금지]</b>: 갭상승 후 차익 매물 윗꼬리 주의, 보유 수익주 분할 익절"
 else:
-    open_forecast = "⚖️ <b>[내일 시초가]</b>: <b>보합권 출발 유력 (±0.3%)</b> (야간 나스닥 연동)"
-    open_guide = "   ⏱️ <b>09:00~09:15 [방향성 확인]</b>: 08:45 코스피200 선물 개장 베이시스(선물-현물) 상방 전환 확인 후 주도주 압축 공략"
+    open_forecast = "⚖️ <b>[내일 시초가]</b>: <b>장 후반 외인 수급 중립</b> → 방향 확인 전 진입 자제"
+    open_guide = "   ⏱️ <b>09:00~09:15 [방향성 확인]</b>: 08:45 코스피200 선물 베이시스 방향 확인 후 주도주만 압축 공략"
 
-profit_stocks = []
-small_dip_stocks = []
-heavy_stocks = []
-
+# 8-1. 보유 종목 액션 (08:00·15:40 공통 비중×손실 우선순위)
+port_action_text = ""
 if port_data and not df_m_tmp.empty:
-    for pk, pv in port_data.items():
-        s_name = str(pv.get('name', pk))
-        s_ep = float(pv.get('entry_price', 0))
-        s_qty = float(pv.get('qty', 0))
-        m_row = df_m_tmp[df_m_tmp['Code'].astype(str).str.zfill(6) == str(pk).zfill(6)]
-        s_cp = float(m_row.iloc[0].get('Close', s_ep)) if not m_row.empty else s_ep
-        s_val = s_ep * s_qty
-        s_pnl = ((s_cp - s_ep) / s_ep * 100) if s_ep > 0 else 0.0
-        s_weight = (s_val / tot_entry * 100) if tot_entry > 0 else 0.0
-
-        if s_pnl >= 5.0:
-            profit_stocks.append(f"{s_name}(+{s_pnl:.1f}%)")
-        elif s_weight < 12.0 and s_pnl <= -5.0:
-            small_dip_stocks.append(f"{s_name}({s_pnl:.1f}%)")
-        elif s_weight >= 12.0 or s_pnl <= -35.0:
-            heavy_stocks.append(f"{s_name}({s_pnl:.1f}%, 비중{s_weight:.0f}%)")
-
-port_action_lines = []
-if profit_stocks:
-    port_action_lines.append(f"🟢 <b>[수익 극대화]</b> {', '.join(profit_stocks)}: 시초가 슈팅 시 1차 익절 목표가에서 <b>50% 분할 익절</b>로 확정수익 확보")
-if small_dip_stocks:
-    port_action_lines.append(f"🟡 <b>[스마트 평단 인하]</b> {', '.join(small_dip_stocks)}: 내일 갭하락 후 09:30 20일선 지지 확인 시 <b>1회 분할 추가매수</b>로 탈출 평단 단축")
-if heavy_stocks:
-    port_action_lines.append(f"🔴 <b>[비중과다 리스크 관리]</b> {', '.join(heavy_stocks)}: 추가 매수 절대 금지! 장중 반등(+3~5%) 출회 시 <b>비중 20~30% 축소</b>로 현금 확보")
-
-port_action_text = "\n".join(port_action_lines) if port_action_lines else "보유 종목 안정권 유지 중 (원칙 매매 준수)"
+    try:
+        port_action_text = tn.build_dynamic_portfolio_morning_guide(port_data, df_m_tmp, include_header=False)
+    except Exception as _pe:
+        print(f"DEBUG: 보유종목 처방전 생성 실패: {_pe}")
+port_action_text = port_action_text or "· 보유 종목 정보 없음"
 
 strat_text = (
     f"{open_forecast}\n"

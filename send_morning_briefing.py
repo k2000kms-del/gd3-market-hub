@@ -99,8 +99,7 @@ for sym, name in [('.IXIC', '나스닥 (기술주)'), ('.SOX', '반도체 지수
     except Exception:
         pass
 
-default_us = ["├ <b>나스닥</b>: 26,306.29 (-0.36%)", "├ <b>반도체 지수</b>: 11,546.68 (+0.67%)"]
-us_mkt_text = "\n".join(us_idx_lines if us_idx_lines else default_us)
+us_mkt_text = "\n".join(us_idx_lines)
 
 # 빅테크 주가
 us_stk_lines = []
@@ -123,7 +122,7 @@ for sym, name in [('NVDA.O', '엔비디아'), ('MU.O', '마이크론'), ('TSLA.O
         pass
 
 if us_stk_lines:
-    us_mkt_text += f"\n└ <b>빅테크</b>: {', '.join(us_stk_lines)}"
+    us_mkt_text = (us_mkt_text + "\n" if us_mkt_text else "") + f"└ <b>빅테크</b>: {', '.join(us_stk_lines)}"
 
 # 6. 실시간 선행 지표 수집
 lead_text = ""
@@ -139,7 +138,7 @@ if sox_chg > 0.3 or nvda_chg > 0.5 or mu_chg > 0.5:
     semi_reasons = []
     if nvda_chg > 0: semi_reasons.append(f"엔비디아 +{nvda_chg:.1f}%")
     if mu_chg > 0: semi_reasons.append(f"마이크론 +{mu_chg:.1f}%")
-    reason_str = f" ({'/'.join(semi_reasons)} 훈풍 ➔ SK하이닉스·삼성전자 갭상승 견인 유력)" if semi_reasons else " (필라델피아 반도체 훈풍 ➔ 삼전/닉스 갭상승 유력)"
+    reason_str = f" ({'/'.join(semi_reasons)} 강세 ➔ SK하이닉스·삼성전자 갭상승 압력)" if semi_reasons else " (필라델피아 반도체 강세 ➔ 삼전/닉스 갭상승 압력)"
     kr_beneficiaries.append(f"<b>반도체/HBM·AI 메모리</b>{reason_str}")
 else:
     kr_cautions.append("<b>반도체 대형주</b> (미 반도체 조정에 따른 외국인 차익 매물 경계)")
@@ -150,16 +149,16 @@ elif tsla_chg < -1.5:
     kr_cautions.append("<b>2차전지/배터리</b> (테슬라 약세로 단기 투심 위축)")
 
 if nasdaq_chg > 0.5:
-    kr_open_forecast = "미 증시 강세 훈풍으로 <b>코스피/코스닥 전반 갭상승 출발 유력</b>"
+    kr_open_forecast = "미 증시 강세 구간 → <b>갭상승 추격 금지, 09:30 눌림 확인</b>"
 elif nasdaq_chg < -0.5:
-    kr_open_forecast = "미 증시 기술주 조정 영향으로 <b>시초가 보수적/갭하락 방어 국면 예상</b>"
+    kr_open_forecast = "미 증시 기술주 약세 구간 → <b>시초가 투매 동참 금지, 지지 확인</b>"
 else:
-    kr_open_forecast = "미 증시 혼조세로 <b>반도체/2차전지 등 개별 주도 섹터 중심 차별화 장세 유력</b>"
+    kr_open_forecast = "미 증시 혼조 구간 → <b>방향 확인 전 진입 자제, 주도주만</b>"
 
 kr_sec_text = (
-    f"🔺 <b>오늘 상승 유력 섹터</b>: {', '.join(kr_beneficiaries) if kr_beneficiaries else '방어주/고배당(금융/통신)'}\n"
-    f"🔻 <b>오늘 조정 경계 섹터</b>: {', '.join(kr_cautions) if kr_cautions else '고밸류 적자 성장주'}\n"
-    f"🧭 <b>오늘 국장 시초가 전망</b>: {kr_open_forecast}"
+    f"🔺 <b>상대 강세 후보</b>: {', '.join(kr_beneficiaries) if kr_beneficiaries else '판정 데이터 없음'}\n"
+    f"🔻 <b>상대 약세 후보</b>: {', '.join(kr_cautions) if kr_cautions else '판정 데이터 없음'}\n"
+    f"🧭 <b>출발 대응</b>: {kr_open_forecast}"
 )
 
 # 8. 포트폴리오 가이드
@@ -191,14 +190,10 @@ except Exception:
 print("  📨 텔레그램 모닝 브리핑 전송 중...")
 res = tn.notify_morning_briefing(
     token=token, chat_id=chat_id,
-    market_regime="상승/횡보 국면",
-    cash_ratio=20.0, stock_ratio=80.0,
-    bollinger_ma5=2680.5, bollinger_status="보통",
     us_market_text=us_mkt_text,
     lead_indicators_text=lead_text,
     kr_impact_text=kr_sec_text,
     portfolio_morning_text=port_morning_text,
-    support_levels_text="6,750선",
     expert_summary_text=expert_intel_text
 )
 
