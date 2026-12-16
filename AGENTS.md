@@ -22,6 +22,12 @@
 - 	elegram_bot_daemon.py: 텔레그램 봇 폴링 및 채널 메시지 수집 데몬
 - 	elegram_notifier.py: 메시지/차트 발송 엔진 및 네이버 실시간 시세 API (etch_realtime_stock_info)
 - chart_image_generator.py: 텔레그램 발송용 캔들 차트 이미지 생성
+- desk_cards.py: 브리핑 본문을 1080×1080 카드뉴스 슬라이드로 렌더 (Pillow + 한글폰트 필요)
+  - 발송 순서: 카드 앨범 → 본문 텍스트. 1장이면 단일 사진, 2~10장이면 앨범
+  - Pillow 미설치·렌더 실패 시 텍스트만 발송. `DESK_CARDS=0` 환경변수로 카드 끄기 가능
+  - 본문에 있는 문장만 카드로 옮긴다(새 수치 생성 금지)
+- cloud_runner.py: GitHub Actions용 브리핑 오케스트레이터 (허용 시간대 게이트 + 상태 파일로 중복 방지)
+- docs/external_scheduler_setup.md: 깃허브 크론 누락 대응 외부 스케줄러 연동 가이드
 - data/my_portfolio.json: 등록된 보유 종목 포트폴리오 (코드, 매수가, 수량 등)
 - data/df_full_market.csv: 시장 전체 종목 스냅샷 데이터
 - data/df_quant_final.csv: 퀀트 스코어 스냅샷 데이터
