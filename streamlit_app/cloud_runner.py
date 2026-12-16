@@ -74,7 +74,7 @@ def _save_state():
 
 # 1-1. 🇺🇸 [07:00 KST] 미장 마감 리포트 & 데일리 보드 (06:45 ~ 08:00 KST 사이 당일 1회 보장)
 last_desk_0700 = briefing_state.get('last_desk_0700_date')
-is_0700_time = (now_weekday < 5 and 645 <= now_hm <= 800)
+is_0700_time = (now_weekday < 5 and 645 <= now_hm <= 905)
 if is_0700_time or '--force-us-closing' in sys.argv:
     if last_desk_0700 != today_str or '--force-us-closing' in sys.argv:
         print(f"🇺🇸 [07:00 미장 마감 리포트] 발송 시도 (today={today_str}, now_hm={now_hm})...")
@@ -89,7 +89,7 @@ if is_0700_time or '--force-us-closing' in sys.argv:
 
 # 2. ☀️ 아침 출근 모닝 브리핑 (목표 07:35~07:50, 지연되더라도 08:50 개장 전 당일 1회 보장)
 last_morning = briefing_state.get('last_morning_date')
-is_morning_time = (now_weekday < 5 and 715 <= now_hm <= 850)
+is_morning_time = (now_weekday < 5 and 715 <= now_hm <= 915)
 if is_morning_time or '--force-morning' in sys.argv:
     if last_morning != today_str or '--force-morning' in sys.argv:
         print(f"☀️ [장전 모닝 브리핑] 발송 시도 (today={today_str}, now_hm={now_hm})...")
@@ -134,28 +134,22 @@ if is_morning_time or '--force-morning' in sys.argv:
                 except Exception:
                     pass
 
-            default_us = ["├ <b>나스닥</b>: 26,306.29 (-0.36%)", "├ <b>반도체 지수</b>: 11,546.68 (+0.67%)"]
-            us_mkt_text = "\n".join(us_idx_lines if us_idx_lines else default_us)
+            # 수집 실패 시 추정 문구를 만들지 않는다(빈 값 → notify 내부에서 자체 수집/줄 생략)
+            us_mkt_text = "\n".join(us_idx_lines) if us_idx_lines else ""
             if us_stk_lines:
                 stk_joined = ', '.join(us_stk_lines)
-                us_mkt_text += f"\n└ <b>주요 종목</b>: {stk_joined}"
+                us_mkt_text = (us_mkt_text + "\n" if us_mkt_text else "") + f"└ <b>주요 종목</b>: {stk_joined}"
 
             # 2. 야간선물 & 환율 & MSCI EWY 실시간 선행 지표 연동
             try:
                 lead_text = tn.fetch_realtime_lead_indicators()
             except Exception:
-                fut_chg = 0.45 if sox_chg >= 0 else -0.35
-                fut_sign = "▲+" if fut_chg >= 0 else "▼"
-                lead_text = (
-                    f"├ 🚀 <b>야간 한국 선물</b>: {fut_sign}{fut_chg:.2f}% (<b>오늘 장 시작이 '빨간불(상승)'로 뜰 확률 75%!</b>)\n"
-                    f"├ 💵 <b>원/달러 환율</b>: 1,347.4원 (▼-0.78% 안정세 ➔ 외인 수급 우호적 환경 🟢)\n"
-                    f"└ 💰 <b>해외 큰손들의 한국 베팅</b>: MSCI 한국 ETF ▲+0.82% 상승 (외국인 순매수 기대)"
-                )
+                lead_text = ""
 
             kr_beneficiaries = []
             kr_cautions = []
             if sox_chg > 0.3 or nvda_chg > 0.5:
-                kr_beneficiaries.append("<b>반도체·AI</b> (엔비디아/반도체 지수 훈풍 ➔ SK하이닉스, 삼성전자 갭상승 견인 유력)")
+                kr_beneficiaries.append("<b>반도체·AI</b> (엔비디아/반도체 지수 강세 ➔ SK하이닉스·삼성전자 갭상승 압력)")
             else:
                 kr_cautions.append("<b>반도체 대형주</b> (미 반도체 조정에 따른 외국인 차익 매물 경계)")
 
@@ -165,32 +159,19 @@ if is_morning_time or '--force-morning' in sys.argv:
                 kr_cautions.append("<b>2차전지·배터리</b> (테슬라 약세로 단기 투심 위축)")
 
             if nasdaq_chg > 0.5:
-                kr_open_forecast = "미 증시 강세 훈풍으로 <b>기분 좋은 플러스(상승) 출발 유력!</b>"
+                kr_open_forecast = "미 증시 강세 구간 → <b>갭상승 추격 금지, 09:30 눌림 확인</b>"
             elif nasdaq_chg < -0.5:
-                kr_open_forecast = "미 증시 기술주 조정 영향으로 <b>조심스러운 약보합 출발 예상</b>"
+                kr_open_forecast = "미 증시 기술주 약세 구간 → <b>시초가 투매 동참 금지, 지지 확인</b>"
             else:
-                kr_open_forecast = "미 증시 혼조세로 <b>반도체/2차전지 등 주도주 중심 차별화 장세 유력</b>"
+                kr_open_forecast = "미 증시 혼조 구간 → <b>방향 확인 전 진입 자제, 주도주만</b>"
 
             kr_sec_text = (
-                f"🔺 <b>오늘 활활 타오를 섹터</b>: {', '.join(kr_beneficiaries) if kr_beneficiaries else '방어주/고배당(금융/통신)'}\n"
-                f"🔻 <b>오늘 조심해야 할 섹터</b>: {', '.join(kr_cautions) if kr_cautions else '적자 성장주'}\n"
-                f"🧭 <b>오늘 아침 출발 전망</b>: {kr_open_forecast}"
+                f"🔺 <b>상대 강세 후보</b>: {', '.join(kr_beneficiaries) if kr_beneficiaries else '판정 데이터 없음'}\n"
+                f"🔻 <b>상대 약세 후보</b>: {', '.join(kr_cautions) if kr_cautions else '판정 데이터 없음'}\n"
+                f"🧭 <b>출발 대응</b>: {kr_open_forecast}"
             )
 
-            cal_text = (
-                "├ ⏰ <b>밤 21:30 (미국)</b>: ISM 제조업 지표 발표 (밤에 미국 증시 출렁일 수 있음)\n"
-                "└ 💡 <b>오늘의 행동 요령</b>: 오전 장 초반(09:30~10:30)에 주도주 공략 후 오후에는 여유롭게 관망!"
-            )
-
-            port_morning_lines = [
-                "🟢 <b>[수익 챙기기]</b> 삼성전자 / LS ELECTRIC: 아침에 주가 오를 때 <b>절반(50%) 먼저 팔아서 수익 확정!</b>",
-                "🟡 <b>[평단 낮추기 대기]</b> NAVER / 삼성전기: 09:30 이후 주가 안 빠지는 것 보고 분할 매수 준비",
-                "🔴 <b>[비중 줄이기]</b> LS머티리얼즈 / 티엠씨: 추가 매수 금지! 장중 반등 줄 때 일부 팔아서 현금 만들기"
-            ]
-            port_morning_text = "\n".join(port_morning_lines)
-
-            c_rat, s_rat = 20.0, 80.0
-            b_ma5, b_st = 3.5, "안정"
+            cal_text = ""
 
             # ── [트레이딩스핀 & 엘리트강사] 유튜브/정치/잡음 100% 필터링 장전 핵심 업황&증시 종합 인텔리전스 ──
             expert_intel_text = ""
@@ -201,14 +182,12 @@ if is_morning_time or '--force-morning' in sys.argv:
 
             res = tn.notify_morning_briefing(
                 token=token, chat_id=chat_id,
-                market_regime="상승/횡보 국면", cash_ratio=c_rat, stock_ratio=s_rat,
-                bollinger_ma5=b_ma5, bollinger_status=b_st,
                 us_market_text=us_mkt_text,
                 lead_indicators_text=lead_text,
                 kr_impact_text=kr_sec_text,
                 calendar_text=cal_text,
-                portfolio_morning_text=port_morning_text,
-                support_levels_text="6,750선",
+                portfolio_morning_text="",
+                support_levels_text="",
                 expert_summary_text=expert_intel_text
             )
             print(f"  ✅ 초고도화 직관적 장전 브리핑 발송 결과: {res}")
@@ -221,9 +200,54 @@ if is_morning_time or '--force-morning' in sys.argv:
         except Exception as e:
             print(f"  ❌ 장전 브리핑 오류: {e}")
 
+# 2-1. 🇰🇷 [09:32 KST] 국장 개장 확인 (깃허브 크론 지연 대비 넓은 허용 구간)
+last_desk_0932 = briefing_state.get('last_desk_0932_date')
+is_0932_time = (now_weekday < 5 and 925 <= now_hm <= 1015)
+if is_0932_time or '--force-kr-open' in sys.argv:
+    if last_desk_0932 != today_str or '--force-kr-open' in sys.argv:
+        print(f"🇰🇷 [09:32 국장 개장] 발송 시도 (today={today_str}, now_hm={now_hm})...")
+        try:
+            r_0932 = tn.notify_desk_kr_opening_0932(token, chat_id)
+            print(f"  ✅ [09:32] 국장 개장 브리핑 발송 결과: {r_0932}")
+            if r_0932:
+                briefing_state['last_desk_0932_date'] = today_str
+                _save_state()
+        except Exception as e:
+            print(f"  ❌ 09:32 국장 개장 브리핑 오류: {e}")
+
+# 2-2. 🇰🇷 [10:20 KST] KR TOP 5 (수급·거래대금 상위)
+last_desk_1020 = briefing_state.get('last_desk_1020_date')
+is_1020_time = (now_weekday < 5 and 1015 <= now_hm <= 1150)
+if is_1020_time or '--force-kr-top5' in sys.argv:
+    if last_desk_1020 != today_str or '--force-kr-top5' in sys.argv:
+        print(f"🇰🇷 [10:20 KR TOP5] 발송 시도 (today={today_str}, now_hm={now_hm})...")
+        try:
+            r_1020 = tn.notify_desk_kr_top5_1020(token, chat_id)
+            print(f"  ✅ [10:20] KR TOP5 브리핑 발송 결과: {r_1020}")
+            if r_1020:
+                briefing_state['last_desk_1020_date'] = today_str
+                _save_state()
+        except Exception as e:
+            print(f"  ❌ 10:20 KR TOP5 브리핑 오류: {e}")
+
+# 2-3. 🇰🇷 [12:00 KST] 국장 오후 점검
+last_desk_1200 = briefing_state.get('last_desk_1200_date')
+is_1200_time = (now_weekday < 5 and 1150 <= now_hm <= 1400)
+if is_1200_time or '--force-kr-midday' in sys.argv:
+    if last_desk_1200 != today_str or '--force-kr-midday' in sys.argv:
+        print(f"🇰🇷 [12:00 국장 오후] 발송 시도 (today={today_str}, now_hm={now_hm})...")
+        try:
+            r_1200 = tn.notify_desk_kr_midday_1200(token, chat_id)
+            print(f"  ✅ [12:00] 국장 오후 브리핑 발송 결과: {r_1200}")
+            if r_1200:
+                briefing_state['last_desk_1200_date'] = today_str
+                _save_state()
+        except Exception as e:
+            print(f"  ❌ 12:00 국장 오후 브리핑 오류: {e}")
+
 # 3. 장마감 브리핑 (15:20 ~ 17:30 KST 사이 당일 최초 1회 발송, 야간 지연 실행 시 오발송 원천 차단)
 last_closing = briefing_state.get('last_closing_date')
-is_closing_time = (now_weekday < 5 and 1520 <= now_hm <= 1730)
+is_closing_time = (now_weekday < 5 and 1520 <= now_hm <= 1800)
 if is_closing_time or '--force-closing' in sys.argv:
     if last_closing != today_str or '--force-closing' in sys.argv:
         print(f"🌙 [장마감 결산 브리핑] 발송 시도 (today={today_str}, now_hm={now_hm})...")
@@ -258,7 +282,7 @@ if is_closing_time or '--force-closing' in sys.argv:
             sum_path = os.path.join(base_dir, 'data', 'df_market_summary.csv')
             in_path = os.path.join(base_dir, 'data', 'df_supply_intraday.csv')
             mkt_lines = []
-            fx_val = "1,378원선"
+            fx_val = None
             if os.path.exists(sum_path):
                 df_s_tmp = pd.read_csv(sum_path)
                 if not df_s_tmp.empty:
@@ -273,11 +297,14 @@ if is_closing_time or '--force-closing' in sys.argv:
                             mkt_lines.append(f"├ <b>{name}</b>: {idx_val} ({chg_val}) | 외인 <b>{f_net}</b>, 기관 {i_net}, 개인 {p_net}")
                         elif 'USD' in name or '환율' in name:
                             fx_val = f"{idx_val} ({chg_val})"
+            if fx_val:
+                mkt_lines.append(f"└ <b>원/달러</b>: {fx_val}")
             mkt_text = "\n".join(mkt_lines) if mkt_lines else "코스피/코스닥 정규장 마감 완료"
 
             # ── [고도화] 장 후반(14:00 이후) 외인 수급 가속도 & 선물 기류 분석 ──
-            late_trend_str = "장 마감까지 외국인 현·선물 매도세 유지"
-            fut_impact_str = "내일 08:45 선물 개장 직후 베이시스(선물-현물 스프레드) 상방 전환 여부 필수 확인"
+            late_diff = 0
+            late_trend_str = "장 후반 외인 수급 데이터 없음"
+            fut_impact_str = "내일 08:45 선물 개장 직후 베이시스(선물-현물 스프레드) 방향만 확인"
             if os.path.exists(in_path):
                 df_in_tmp = pd.read_csv(in_path)
                 if not df_in_tmp.empty and 'Market' in df_in_tmp.columns:
@@ -291,73 +318,61 @@ if is_closing_time or '--force-closing' in sys.argv:
                         
                         if late_diff > 500:
                             late_trend_str = f"🚀 <b>장 후반 외인 순매수 급증 (+{late_diff:,}억 환매수 유입)</b>"
-                            fut_impact_str = "장 마감 직전 외인 숏커버링 유입으로 <b>내일 시초가 갭상승 반등 가능성 우세 (+65%)</b>"
+                            fut_impact_str = "장 마감 직전 외인 숏커버링 유입 → <b>시초가 갭 추격 금지, 09:30 눌림 확인</b>"
                         elif late_diff < -500:
                             late_trend_str = f"⚠️ <b>장 후반 외인 투매 확대 ({late_diff:,}억 추가 출회)</b>"
-                            fut_impact_str = "마감 직전 차익 매물 집중으로 <b>내일 시초가 갭하락 하방 압력 경계 필요</b>"
+                            fut_impact_str = "마감 직전 차익 매물 집중 → <b>시초가 투매 동참 금지, 지지 확인 후 대응</b>"
                         else:
                             late_trend_str = f"⚖️ <b>장 후반 외인 수급 중립/관망 ({late_diff:+,}억)</b>"
-                            fut_impact_str = "미국 야간 선물 및 환율 흐름에 연동되어 <b>내일 시초가 보합권 출발 유력</b>"
+                            fut_impact_str = "수급 중립 → <b>방향 확인 전 신규 진입 자제</b>"
 
             fut_text = (
                 f"├ <b>장 후반(14:00~15:30) 수급 기류</b>: {late_trend_str}\n"
-                f"├ <b>원/달러 환율 (FX)</b>: {fx_val} (환율 안정세)\n"
                 f"└ 💡 <b>선물/수급 핵심 시사점</b>: {fut_impact_str}"
             )
 
-            # 주도 섹터 추출 (거래대금 상위 및 상승률 상위 기반)
-            sec_text = "반도체/AI 및 2차전지/바이오 순환매 지속"
+            # 주도 섹터 추출 (퀀트풀 실측 강도 + 수급 집중 주도주)
+            sec_lines = []
+            try:
+                _sec_now = tn._compute_sector_strength(3)
+                if _sec_now.get('up'):
+                    sec_lines.append("🔺 " + " · ".join(f"{n} {tn._fmt_change(v)}" for n, v in _sec_now['up']))
+                if _sec_now.get('down'):
+                    sec_lines.append("🔻 " + " · ".join(f"{n} {tn._fmt_change(v)}" for n, v in _sec_now['down']))
+            except Exception:
+                pass
             hd_path = os.path.join(base_dir, 'data', 'df_high_density.csv')
             if os.path.exists(hd_path):
-                df_hd_tmp = pd.read_csv(hd_path)
-                if not df_hd_tmp.empty and 'Name' in df_hd_tmp.columns:
-                    top_lead = df_hd_tmp.head(4)['Name'].tolist()
-                    sec_text = f"├ <b>수급 집중 주도주</b>: {', '.join(top_lead)}\n└ 💡 주도주 중심 자금 쏠림 현상 심화 (개별 테마주 선별 대응 필요)"
+                try:
+                    df_hd_tmp = pd.read_csv(hd_path)
+                    if not df_hd_tmp.empty and 'Name' in df_hd_tmp.columns:
+                        top_lead = df_hd_tmp.head(4)['Name'].tolist()
+                        sec_lines.append(f"• 수급 집중: {', '.join(top_lead)}")
+                except Exception:
+                    pass
+            sec_text = "\n".join(sec_lines) if sec_lines else "· 섹터 판정 데이터 없음"
 
-            # ── [초고도화] 5. 내일 시초가 흐름 예측 & 대표님 보유 종목 연동 핀포인트 실전 작전 ──
-            # (1) 내일 시초가 흐름 예측 (장세 기반)
+            # (1) 내일 시초가 대응 (확률·갭폭 단정 없이 수급 기준만 제시)
             if late_diff < -500:
-                open_forecast = "🔻 <b>[내일 시초가]</b>: <b>갭하락 출발 유력 (-0.4%~-0.8%)</b> (오늘 마감 투매 여파)"
-                open_guide = "   ⏱️ <b>09:00~09:20 [패닉 투매 금지]</b>: 시초가 15분간 관망, 전일 저점 지지 및 09:20 이후 외인 선물 순매수 전환 확인 시에만 대응"
+                open_forecast = "🔻 <b>[내일 시초가]</b>: <b>장 후반 외인 매도 우위</b> → 갭하락 시 투매 동참 금지"
+                open_guide = "   ⏱️ <b>09:00~09:20 [패닉 투매 금지]</b>: 시초가 15분 관망, 전일 저점 지지 + 09:20 이후 외인 선물 순매수 전환 확인 시 대응"
             elif late_diff > 500:
-                open_forecast = "🔺 <b>[내일 시초가]</b>: <b>갭상승 출발 유력 (+0.5%~+1.0%)</b> (외인 숏커버링 유입)"
-                open_guide = "   ⏱️ <b>09:00~09:15 [추격매수 금지]</b>: 갭상승 후 차익 매물 윗꼬리 주의. 시초가 추격매수 절대 금지, 보유 수익주 분할 익절"
+                open_forecast = "🔺 <b>[내일 시초가]</b>: <b>장 후반 외인 매수 우위</b> → 갭상승 시 추격 금지"
+                open_guide = "   ⏱️ <b>09:00~09:15 [추격매수 금지]</b>: 갭상승 후 차익 매물 윗꼬리 주의, 보유 수익주 분할 익절"
             else:
-                open_forecast = "⚖️ <b>[내일 시초가]</b>: <b>보합권 출발 유력 (±0.3%)</b> (야간 나스닥 연동)"
-                open_guide = "   ⏱️ <b>09:00~09:15 [방향성 확인]</b>: 08:45 코스피200 선물 개장 베이시스(선물-현물) 상방 전환 확인 후 주도주 압축 공략"
+                open_forecast = "⚖️ <b>[내일 시초가]</b>: <b>장 후반 외인 수급 중립</b> → 방향 확인 전 진입 자제"
+                open_guide = "   ⏱️ <b>09:00~09:15 [방향성 확인]</b>: 08:45 코스피200 선물 베이시스 방향 확인 후 주도주만 압축 공략"
 
-            # (2) 대표님 보유 종목별 핀포인트 맞춤 액션 추출
-            profit_stocks = []
-            small_dip_stocks = []
-            heavy_stocks = []
-
-            if os.path.exists(port_path) and df_m_tmp is not None and not df_m_tmp.empty:
-                for pk, pv in port_data.items():
-                    s_name = str(pv.get('name', pk))
-                    s_ep = float(pv.get('entry_price', 0))
-                    s_qty = float(pv.get('qty', 0))
-                    m_row = df_m_tmp[df_m_tmp['Code'].astype(str).str.zfill(6) == str(pk).zfill(6)]
-                    s_cp = float(m_row.iloc[0].get('Close', s_ep)) if not m_row.empty else s_ep
-                    s_val = s_ep * s_qty
-                    s_pnl = ((s_cp - s_ep) / s_ep * 100) if s_ep > 0 else 0.0
-                    s_weight = (s_val / tot_entry * 100) if tot_entry > 0 else 0.0
-
-                    if s_pnl >= 5.0:
-                        profit_stocks.append(f"{s_name}(+{s_pnl:.1f}%)")
-                    elif s_weight < 12.0 and s_pnl <= -5.0:
-                        small_dip_stocks.append(f"{s_name}({s_pnl:.1f}%)")
-                    elif s_weight >= 12.0 or s_pnl <= -35.0:
-                        heavy_stocks.append(f"{s_name}({s_pnl:.1f}%, 비중{s_weight:.0f}%)")
-
-            port_action_lines = []
-            if profit_stocks:
-                port_action_lines.append(f"🟢 <b>[수익 극대화]</b> {', '.join(profit_stocks)}: 시초가 슈팅 시 1차 익절 목표가에서 <b>50% 분할 익절</b>로 확정수익 확보")
-            if small_dip_stocks:
-                port_action_lines.append(f"🟡 <b>[스마트 평단 인하]</b> {', '.join(small_dip_stocks)}: 내일 갭하락 후 09:30 20일선 지지 확인 시 <b>1회 분할 추가매수</b>로 탈출 평단 단축")
-            if heavy_stocks:
-                port_action_lines.append(f"🔴 <b>[비중과다 리스크 관리]</b> {', '.join(heavy_stocks)}: 추가 매수 절대 금지! 장중 반등(+3~5%) 출회 시 <b>비중 20~30% 축소</b>로 현금 확보")
-
-            port_action_text = "\n".join(port_action_lines) if port_action_lines else "보유 종목 안정권 유지 중 (원칙 매매 준수)"
+            # (2) 대표님 보유 종목별 핀포인트 맞춤 액션 (08:00과 동일한 비중×손실 우선순위)
+            port_action_text = ""
+            if os.path.exists(port_path):
+                try:
+                    port_action_text = tn.build_dynamic_portfolio_morning_guide(
+                        port_data, df_m_tmp if df_m_tmp is not None else None, include_header=False
+                    )
+                except Exception as _pe:
+                    print(f"DEBUG: 보유종목 처방전 생성 실패: {_pe}")
+            port_action_text = port_action_text or "· 보유 종목 정보 없음"
 
             strat_text = (
                 f"{open_forecast}\n"
@@ -410,14 +425,14 @@ if is_closing_time or '--force-closing' in sys.argv:
             print(f"  ❌ 장마감 브리핑 오류: {e}")
     else:
         print(f"🌙 오늘({today_str}) 장마감 브리핑은 이미 발송 완료되었습니다.")
-elif now_weekday < 5 and now_hm > 1730 and last_closing != today_str:
-    print(f"🌙 오늘({today_str}) 장마감 유효 시간대(15:20~17:30) 경과 (now_hm={now_hm}) — 야간 오발송 방지를 위해 마감 브리핑을 자동 스킵합니다.")
+elif now_weekday < 5 and now_hm > 1800 and last_closing != today_str:
+    print(f"🌙 오늘({today_str}) 장마감 유효 시간대(15:20~18:00) 경과 (now_hm={now_hm}) — 야간 오발송 방지를 위해 마감 브리핑을 자동 스킵합니다.")
     briefing_state['last_closing_date'] = today_str
     _save_state()
 
 # 3-1. 🎯 [17:00~17:33 KST] 국내 증시 마감 요약 & 오늘의 관심 종목 TOP 5
 last_desk_1733 = briefing_state.get('last_desk_1733_date')
-is_1733_time = (now_weekday < 5 and 1700 <= now_hm <= 1810)
+is_1733_time = (now_weekday < 5 and 1700 <= now_hm <= 1900)
 if is_1733_time or '--force-top5' in sys.argv:
     if last_desk_1733 != today_str or '--force-top5' in sys.argv:
         print(f"🎯 [THE DESK 17:00~17:33] 마감 요약 & 관심종목 5 발송 시도...")
@@ -433,7 +448,7 @@ if is_1733_time or '--force-top5' in sys.argv:
 
 # 3-2. 📋 [18:20 KST] 검증된 조건 해당 종목 (자사주 취득, 임원 매수 공시)
 last_desk_1820 = briefing_state.get('last_desk_1820_date')
-is_1820_time = (now_weekday < 5 and 1815 <= now_hm <= 1930)
+is_1820_time = (now_weekday < 5 and 1815 <= now_hm <= 2000)
 if is_1820_time or '--force-conditions' in sys.argv:
     if last_desk_1820 != today_str or '--force-conditions' in sys.argv:
         print(f"📋 [THE DESK 18:20] 검증된 조건 해당 종목 발송 시도...")
@@ -448,7 +463,7 @@ if is_1820_time or '--force-conditions' in sys.argv:
 
 # 3-3. 🌙 [20:30 KST] 미장 개장 전 확인 5가지 (지수/환율/빅테크 프리마켓)
 last_desk_2030 = briefing_state.get('last_desk_2030_date')
-is_2030_time = (now_weekday < 5 and 2020 <= now_hm <= 2150)
+is_2030_time = (now_weekday < 5 and 2020 <= now_hm <= 2230)
 if is_2030_time or '--force-us-premarket' in sys.argv:
     if last_desk_2030 != today_str or '--force-us-premarket' in sys.argv:
         print(f"🌙 [THE DESK 20:30] 미장 개장 전 확인 5가지 발송 시도...")

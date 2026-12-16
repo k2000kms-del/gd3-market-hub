@@ -7,3 +7,5 @@ requests>=2.31.0
 lxml>=4.9.0
 supabase>=2.0.0
 streamlit-autorefresh
+Pillow>=10.0.0
+matplotlib>=3.8.0

@@ -281,6 +281,13 @@ def _send(token: str, chat_id: str, text: str, parse_mode: str = "HTML", reply_m
     # 야간(22:00~08:00) 또는 주말에는 폰 소리/진동 없이 조용히 도착하도록 자동 무음 처리
     silent_flag = disable_notification if disable_notification is not None else is_silent_hours()
 
+    # 텔레그램 1건 한도(4096자) 초과 방지
+    try:
+        if len(text) > 4000:
+            text = smart_truncate(text, 4000)
+    except Exception:
+        pass
+
     try:
         url = _TG_API_BASE.format(token=token)
         payload = {
@@ -405,6 +412,28 @@ def _send_media_group(token: str, chat_id: str, images: list, caption: str = "")
     except Exception as e:
         print(f"DEBUG: sendMediaGroup 발송 실패: {e}")
         return False
+
+
+def _send_with_cards(token: str, chat_id: str, text: str, parse_mode: str = "HTML", reply_markup: dict = None, force_send: bool = False, disable_notification: bool = None) -> bool:
+    """브리핑 본문을 카드뉴스 앨범으로 먼저 보낸 뒤 본문 텍스트를 발송한다.
+    카드 생성이 실패하거나 Pillow가 없으면 텍스트만 발송한다(기존 동작 보장).
+    환경변수 DESK_CARDS=0 이면 카드 없이 텍스트만 발송한다(비상 스위치)."""
+    import os as _os
+    cards_on = str(_os.environ.get('DESK_CARDS', '1')).strip().lower() not in ('0', 'false', 'off', 'no')
+    try:
+        if cards_on and text and len(text) >= 150:
+            from desk_cards import build_slides_from_text, make_caption
+            slides = build_slides_from_text(text)
+            if len(slides) == 1:
+                # 텔레그램 앨범은 2장 이상 필요 → 1장이면 단일 사진으로 발송
+                _send_photo(token, chat_id, slides[0], caption=make_caption(text),
+                             reply_markup=reply_markup, force_send=force_send)
+            elif len(slides) >= 2:
+                _send_media_group(token, chat_id, slides, caption=make_caption(text))
+    except Exception as e:
+        print(f"DEBUG: 카드뉴스 생성/발송 실패 → 텍스트만 발송: {e}")
+    return _send(token, chat_id, text, parse_mode=parse_mode, reply_markup=reply_markup,
+                 force_send=force_send, disable_notification=disable_notification)
 
 
 def _get_stock_chart_safe(code: str, name: str, score: float = None, target_price: float = None, stop_loss: float = None) -> bytes:
@@ -818,12 +847,7 @@ def fetch_us_stock_market_overview() -> str:
     m7_str = _get_stk_str(m7_tickers)
     core_str = _get_stk_str(core_tickers)
 
-    res_lines = idx_lines if idx_lines else [
-        "├ <b>나스닥 (기술주)</b>: 26,306.29 (-0.36%)",
-        "├ <b>반도체 지수</b>: 11,546.68 (▲+0.67%)",
-        "├ S&P500: 7,678.75 (-0.43%)",
-        "├ 다우존스: 53,217.56 (-0.64%)"
-    ]
+    res_lines = idx_lines
     if m7_str:
         res_lines.append(f"├ 🏛️ <b>M7 빅테크</b>: {m7_str}")
     if core_str:
@@ -831,57 +855,316 @@ def fetch_us_stock_market_overview() -> str:
     return "\n".join(res_lines)
 
 
-def build_dynamic_portfolio_morning_guide(portfolio_data: dict, df_m_raw=None) -> str:
+# ─────────────────────────────────────────────────────────────
+# 🧮 [공통 실측 헬퍼] 하드코딩 추정치 대신 실제 수집값만 사용한다.
+#    수집 실패 시 해당 키를 만들지 않으므로, 호출부는 없는 값을 출력하지 않는다.
+# ─────────────────────────────────────────────────────────────
+
+def _fmt_change(val) -> str:
+    """등락률 표기: ▲+0.67% / ▼-1.20% / ―0.00%"""
+    try:
+        v = float(val)
+    except Exception:
+        return "―"
+    arrow = "▲" if v > 0 else ("▼" if v < 0 else "―")
+    return f"{arrow}{v:+.2f}%"
+
+
+def _load_data_csv(filename: str):
+    """data/ CSV 로더 (루트 ↔ streamlit_app 미러 양방향 탐색). 실패 시 None."""
+    import os
+    try:
+        import pandas as pd
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        for p in [
+            os.path.join(base_dir, 'data', filename),
+            os.path.join(os.path.dirname(base_dir), 'streamlit_app', 'data', filename),
+            os.path.join(os.path.dirname(base_dir), 'data', filename),
+        ]:
+            if os.path.exists(p):
+                return pd.read_csv(p)
+    except Exception:
+        pass
+    return None
+
+
+def _load_full_market_df(df_m_raw=None):
+    """전종목 시세 DF (인자 우선, 없으면 CSV 폴백). 실패 시 None."""
+    try:
+        if df_m_raw is not None and hasattr(df_m_raw, 'empty') and not df_m_raw.empty:
+            return df_m_raw
+    except Exception:
+        pass
+    return _load_data_csv('df_full_market.csv')
+
+
+def _fetch_fx():
+    """원/달러 실시간 (가격, 등락률%). 실패 시 (None, None)."""
+    try:
+        headers = {'User-Agent': 'Mozilla/5.0', 'Referer': 'https://finance.daum.net/'}
+        r = requests.get('https://finance.daum.net/api/exchanges/FRX.KRWUSD', headers=headers, timeout=3)
+        if r.status_code == 200:
+            d = r.json()
+            return float(d.get('basePrice')), float(d.get('changeRate', 0)) * 100
+    except Exception:
+        pass
+    return None, None
+
+
+def _fetch_market_snapshot() -> dict:
+    """미 지수·VIX·금리·유가·환율·EWY 실측 스냅샷 (실패 항목은 키 없음)."""
+    headers = {'User-Agent': 'Mozilla/5.0'}
+    snap = {}
+
+    for sym, key in [('.IXIC', 'nasdaq'), ('.SOX', 'sox'), ('.INX', 'sp500'), ('.DJI', 'dow')]:
+        try:
+            r = requests.get(f'https://api.stock.naver.com/index/{sym}/basic', headers=headers, timeout=3)
+            if r.status_code == 200:
+                d = r.json()
+                snap[key] = float(str(d.get('fluctuationsRatio', '0')).replace('%', '').strip())
+                snap[key + '_price'] = str(d.get('closePrice', '-'))
+        except Exception:
+            pass
+
+    for url, key in [
+        ('https://query1.finance.yahoo.com/v8/finance/chart/%5EVIX', 'vix'),
+        ('https://query1.finance.yahoo.com/v8/finance/chart/%5ETNX', 'tnx'),
+        ('https://query1.finance.yahoo.com/v8/finance/chart/CL%3DF', 'wti'),
+    ]:
+        try:
+            r = requests.get(url, headers=headers, timeout=3)
+            if r.status_code == 200:
+                meta = r.json()['chart']['result'][0]['meta']
+                p = float(meta.get('regularMarketPrice'))
+                prev = float(meta.get('chartPreviousClose', p)) or p
+                snap[key] = p
+                snap[key + '_chg'] = p - prev
+                snap[key + '_pct'] = ((p - prev) / prev * 100) if prev else 0.0
+        except Exception:
+            pass
+
+    fx_p, fx_pct = _fetch_fx()
+    if fx_p is not None:
+        snap['fx'] = fx_p
+        snap['fx_pct'] = fx_pct
+
+    try:
+        r = requests.get('https://api.stock.naver.com/etf/EWY/basic', headers=headers, timeout=3)
+        if r.status_code == 200:
+            snap['ewy'] = float(str(r.json().get('fluctuationsRatio', '0')).replace('%', '').strip())
+    except Exception:
+        pass
+
+    return snap
+
+
+def _fetch_m7_snapshot() -> list:
+    """M7 빅테크 실측 등락률 [('엔비디아', -4.2), ...]. 실패 종목은 제외."""
+    headers = {'User-Agent': 'Mozilla/5.0'}
+    out = []
+    for sym, name in [('NVDA.O', '엔비디아'), ('META.O', '메타'), ('AMZN.O', '아마존'),
+                      ('MSFT.O', '마소'), ('GOOGL.O', '알파벳'), ('AAPL.O', '애플'), ('TSLA.O', '테슬라')]:
+        try:
+            r = requests.get(f'https://api.stock.naver.com/stock/{sym}/basic', headers=headers, timeout=3)
+            if r.status_code == 200:
+                chg = float(str(r.json().get('fluctuationsRatio', '0')).replace('%', '').strip())
+                out.append((name, chg))
+        except Exception:
+            pass
+    return out
+
+
+def _fetch_kr_snapshot() -> dict:
+    """코스피/코스닥 지수 + 외국인 순매수(억) + 환율 실측 스냅샷."""
+    headers = {'User-Agent': 'Mozilla/5.0'}
+    snap = {}
+    for mkt, key in [('KOSPI', 'kospi'), ('KOSDAQ', 'kosdaq')]:
+        try:
+            r = requests.get(f'https://m.stock.naver.com/api/index/{mkt}/basic', headers=headers, timeout=3)
+            if r.status_code == 200:
+                d = r.json()
+                snap[key] = float(str(d.get('fluctuationsRatio', '0')).replace('%', '').strip())
+                snap[key + '_price'] = str(d.get('closePrice', '-'))
+        except Exception:
+            pass
+    try:
+        r = requests.get('https://m.stock.naver.com/api/index/KOSPI/trend', headers=headers, timeout=3)
+        if r.status_code == 200:
+            fv = str(r.json().get('foreignValue', '')).replace(',', '').replace('+', '').strip()
+            snap['foreign'] = float(fv)
+    except Exception:
+        pass
+    fx_p, fx_pct = _fetch_fx()
+    if fx_p is not None:
+        snap['fx'] = fx_p
+        snap['fx_pct'] = fx_pct
+    return snap
+
+
+def _compute_market_breadth():
+    """전종목 등락 종목 수 (상승, 하락, 보합). 실패 시 None."""
+    df = _load_full_market_df()
+    if df is None:
+        return None
+    try:
+        if df.empty or 'ChagesRatio' not in df.columns:
+            return None
+        import pandas as pd
+        r = pd.to_numeric(df['ChagesRatio'], errors='coerce').dropna()
+        if r.empty:
+            return None
+        return int((r > 0).sum()), int((r < 0).sum()), int((r == 0).sum())
+    except Exception:
+        return None
+
+
+def _compute_sector_strength(top_n: int = 3) -> dict:
+    """퀀트 풀(df_quant_final) Sector별 평균 등락률 상·하위 top_n."""
+    df = _load_data_csv('df_quant_final.csv')
+    if df is None:
+        return {}
+    try:
+        if df.empty or 'Sector' not in df.columns or 'ChagesRatio' not in df.columns:
+            return {}
+        import pandas as pd
+        d = df[['Sector', 'ChagesRatio']].copy()
+        d['chg'] = pd.to_numeric(d['ChagesRatio'], errors='coerce')
+        d['Sector'] = d['Sector'].astype(str).str.strip()
+        d = d[d['Sector'].ne('') & d['chg'].notna()]
+        if d.empty:
+            return {}
+        g = d.groupby('Sector')['chg'].agg(['mean', 'count'])
+        g = g[g['count'] >= 2]
+        if g.empty:
+            return {}
+        g = g.sort_values('mean', ascending=False)
+        up = [(str(i), float(v)) for i, v in g['mean'].head(top_n).items() if float(v) > 0]
+        dn = [(str(i), float(v)) for i, v in g['mean'].tail(top_n).items() if float(v) < 0]
+        dn.reverse()
+        return {'up': up, 'down': dn}
+    except Exception:
+        return {}
+
+
+def build_dynamic_portfolio_morning_guide(portfolio_data: dict, df_m_raw=None, include_header: bool = True) -> str:
     """
-    대표님 실제 보유 포트폴리오의 실시간 수익률을 계산하여
-    1) 수익권 (+3% 이상) ➔ 분할 익절 처방전
-    2) 평단 부근 (-3% ~ +3%) ➔ 지지선 확인 후 분할 매수 대기 처방전
-    3) 손실/비중과다 (-3% 미만) ➔ 물타기 금지 및 반등 시 비중 축소 처방전
-    을 1:1 맞춤형으로 작성.
+    보유 포트폴리오를 '비중 × 손실률' 우선순위로 정렬한 1:1 처방전.
+
+    기존처럼 전 종목에 동일한 '물타기 금지' 문장을 반복하지 않고,
+    정리 우선순위와 축소 비율을 종목별 수치로 지시한다.
+
+    등급
+      🔴 1순위 : 비중 10% 이상 & 손실 -30% 이하, 또는 손실 -60% 이하
+      🟠 2순위 : 손실 -30% 이하
+      🟡 3순위 : 손실 -30% 미만 (홀딩)
+      🟢 익절   : +3% 이상
+      ⚪ 소액   : 비중 3% 미만 (관리 제외)
     """
     if not portfolio_data:
-        return (
-            "🟢 <b>[수익 챙기기]</b> 수익률 +3% 이상 종목: 시초가 갭 슈팅 시 50% 분할 익절로 확정 수익 확보\n"
-            "🟡 <b>[평단 낮추기 대기]</b> 평단가 부근 종목: 09:30 이후 20일선 지지 확인 후 분할 매수 준비\n"
-            "🔴 <b>[비중 줄이기]</b> 손실 과다 종목: 무리한 물타기 절대 금지! 장중 반등 줄 때 일부 매도로 현금 확보"
-        )
-    
-    profit_items = []
-    flat_items = []
-    risk_items = []
+        return "💼 보유 종목 없음 · 종목 등록 후 1:1 처방전이 표시됩니다"
 
+    df_m = _load_full_market_df(df_m_raw)
+
+    rows = []
+    tot_entry = 0.0
+    tot_eval = 0.0
     for code, info in portfolio_data.items():
-        name = info.get('name', code)
-        ep = float(info.get('entry_price', 0))
+        try:
+            ep = float(info.get('entry_price', 0) or 0)
+            qty = float(info.get('qty', 0) or 0)
+        except Exception:
+            continue
         cur_p = ep
-        if df_m_raw is not None and hasattr(df_m_raw, 'empty') and not df_m_raw.empty and 'Code' in df_m_raw.columns:
-            m = df_m_raw[df_m_raw['Code'].astype(str).str.zfill(6) == str(code).zfill(6)]
-            if not m.empty:
-                cur_p = float(m.iloc[0]['Close'])
-        pct = ((cur_p - ep) / ep * 100) if ep > 0 else 0.0
-        sign = "+" if pct >= 0 else ""
-        entry_str = f"<b>{name}</b> ({sign}{pct:.1f}%)"
-        if pct >= 3.0:
-            profit_items.append(entry_str)
-        elif pct >= -3.0:
-            flat_items.append(entry_str)
+        day_chg = 0.0
+        try:
+            if df_m is not None and not df_m.empty and 'Code' in df_m.columns:
+                m = df_m[df_m['Code'].astype(str).str.zfill(6) == str(code).zfill(6)]
+                if not m.empty:
+                    cur_p = float(m.iloc[0]['Close'])
+                    day_chg = float(m.iloc[0].get('ChagesRatio', 0) or 0)
+        except Exception:
+            pass
+        ent = ep * qty
+        tot_entry += ent
+        tot_eval += cur_p * qty
+        rows.append({
+            'name': info.get('name', code),
+            'pnl': ((cur_p - ep) / ep * 100) if ep > 0 else 0.0,
+            'day': day_chg,
+            'entry_val': ent,
+        })
+
+    if not rows:
+        return "💼 보유 종목 정보를 읽을 수 없습니다"
+
+    for r in rows:
+        r['weight'] = (r['entry_val'] / tot_entry * 100) if tot_entry > 0 else 0.0
+
+    p1, p2, p3, profit, tiny = [], [], [], [], []
+    for r in rows:
+        pnl = r['pnl']
+        w = r['weight']
+        if w < 3.0 and pnl > -60.0:
+            tiny.append(r)
+        elif pnl >= 3.0:
+            profit.append(r)
+        elif (w >= 10.0 and pnl <= -30.0) or pnl <= -60.0:
+            p1.append(r)
+        elif pnl <= -30.0:
+            p2.append(r)
         else:
-            risk_items.append(entry_str)
+            p3.append(r)
+
+    # 우선순위 = 비중 × 손실 깊이
+    p1.sort(key=lambda x: x['weight'] * abs(x['pnl']), reverse=True)
+    p2.sort(key=lambda x: x['weight'] * abs(x['pnl']), reverse=True)
+    p3.sort(key=lambda x: x['weight'] * abs(x['pnl']), reverse=True)
+
+    def _line(r, action):
+        note = ""
+        if r['day'] >= 1.0:
+            note = f" · 당일 {_fmt_change(r['day'])} 반등"
+        elif r['day'] <= -1.0:
+            note = f" · 당일 {_fmt_change(r['day'])}"
+        return f"• <b>{r['name']}</b> {r['pnl']:+.1f}% · 비중 {r['weight']:.1f}%{note} → {action}"
+
+    tot_pnl = tot_eval - tot_entry
+    tot_pct = ((tot_pnl / tot_entry) * 100) if tot_entry > 0 else 0.0
 
     lines = []
-    if profit_items:
-        lines.append(f"🟢 <b>[수익 챙기기]</b> {', '.join(profit_items)}: 아침 슈팅 시 <b>절반(50%) 분할 익절하여 확정 수익 확보 권장!</b>")
-    else:
-        lines.append("🟢 <b>[수익 챙기기]</b> 현재 +3% 이상 도달 종목 없음 ➔ 뇌동 추격매수 금지")
+    if include_header:
+        lines.append(f"💼 보유 {len(rows)}종목 · 총 {tot_pct:+.1f}% (평가 {tot_eval:,.0f}원)")
 
-    if flat_items:
-        lines.append(f"🟡 <b>[평단 관리/관망]</b> {', '.join(flat_items)}: 09:30 이후 지지선 확인 후 1회 분할 매수 타점 탐색")
-    
-    if risk_items:
-        shown_risk = risk_items[:4]
-        rest_cnt = len(risk_items) - len(shown_risk)
-        risk_str = ', '.join(shown_risk) + (f" 외 {rest_cnt}종목" if rest_cnt > 0 else "")
-        lines.append(f"🔴 <b>[리스크 관리]</b> {risk_str}: <b>무리한 물타기 절대 금지!</b> 장중 반등 시 일부 비중 축소로 현금 회수")
+    if p1:
+        if lines:
+            lines.append("")
+        lines.append("🔴 1순위 정리 검토 (비중 × 손실)")
+        for r in p1:
+            cut = 30 if r['weight'] >= 25 else (25 if r['weight'] >= 15 else 20)
+            lines.append(_line(r, f"반등 시 <b>{cut}% 축소</b>"))
+    if p2:
+        if lines:
+            lines.append("")
+        lines.append("🟠 2순위 손실 관리")
+        for r in p2:
+            lines.append(_line(r, "+5% 반등 시 10~20% 축소"))
+    if p3:
+        if lines:
+            lines.append("")
+        lines.append("🟡 3순위 홀딩")
+        for r in p3:
+            lines.append(_line(r, "홀딩 · 추가 10% 하락 시 손절 검토"))
+    if profit:
+        if lines:
+            lines.append("")
+        lines.append("🟢 익절 구간")
+        for r in profit:
+            lines.append(_line(r, "50% 분할 익절"))
+    if tiny:
+        if lines:
+            lines.append("")
+        names = ', '.join(f"{r['name']}({r['pnl']:+.1f}%)" for r in tiny)
+        lines.append(f"⚪ 소액(비중 3%↓) 관리 제외: {names}")
 
     return "\n".join(lines)
 
@@ -1400,21 +1683,19 @@ def notify_morning_briefing(
     expert_summary_text: str = "",
     gap_trap_warning: bool = True,
 ) -> bool:
-    """장 시작 전(08:50) 초보자도 한눈에 이해하는 미국 증시 총평, 시초가 선행 지표, 간밤 글로벌 및 국내 핵심 업황 종합 분석, 국장 핫섹터, 오늘 일정 및 실전 작전 브리핑."""
-    
+    """[08:00 장전] 결론 3줄 + 실측 지표 + 보유종목 우선순위 처방전 (하드코딩 추정치 미사용)."""
+    from datetime import datetime, timezone, timedelta
+    now_kst = datetime.now(timezone(timedelta(hours=9)))
+    date_str = now_kst.strftime('%m/%d')
+    weekday_kr = ['월', '화', '수', '목', '금', '토', '일'][now_kst.weekday()]
+
     # 1. 간밤 미 증시 매크로 (M7 빅테크 + 국장 직결 핵심주 자동 연동)
     if not us_market_text:
         try:
             us_market_text = fetch_us_stock_market_overview()
         except Exception:
             pass
-    us_sec = us_market_text or (
-        "├ <b>나스닥 (기술주)</b>: 26,306.29 (-0.36%)\n"
-        "├ <b>반도체 지수</b>: 11,546.68 (<b>▲+0.67% 상승</b> 🟢)\n"
-        "├ <b>S&P500 / 다우</b>: 7,678.75 (-0.43%) / 53,217.56 (-0.64%)\n"
-        "├ 🏛️ <b>M7 빅테크</b>: 엔비디아 ▲+0.8%, 메타 ▲+1.0%, 아마존 ▼-0.2%, 구글 ▼-1.1%, 마소 ▼-2.0%, 애플 ▼-2.5%, 테슬라 ▼-5.9%\n"
-        "└ 🔬 <b>국장 핵심 연동주</b>: 마이크론 ▲+6.1%, ASML ▲+4.2%, TSMC ▲+2.9%, 일라이릴리 ▼-0.9%"
-    )
+    us_sec = us_market_text or "· 미장 지수 수집 실패 (네이버 API 응답 없음)"
 
     # 2. 국장 시초가 선행 지표 (초보자용 직관 표현)
     if not lead_indicators_text:
@@ -1422,11 +1703,7 @@ def notify_morning_briefing(
             lead_indicators_text = fetch_realtime_lead_indicators()
         except Exception:
             pass
-    lead_sec = lead_indicators_text or (
-        "├ 🚀 <b>야간 한국 선물</b>: ▲+0.45% 상승 ➔ <b>오늘 아침 장 시작이 '빨간불(상승)'로 뜰 확률 75%!</b>\n"
-        "├ 💵 <b>원/달러 환율</b>: 1,376.5원 (▼-2.0원 하락 ➔ 외국인이 한국 주식 사기 좋은 환경! 🟢)\n"
-        "└ 💰 <b>해외 큰손들의 한국 베팅</b>: MSCI 한국 ETF ▲+0.82% 상승 (외국인 순매수 기대)"
-    )
+    lead_sec = lead_indicators_text or "· 선행 지표 수집 실패"
 
     # 2-1. 간밤 글로벌 증시 & 국내 핵심 업황 종합 분석 (5대 핵심 채널 유기적 합성)
     if not expert_summary_text:
@@ -1437,34 +1714,42 @@ def notify_morning_briefing(
 
     external_sec = ""
     if expert_summary_text:
-        external_sec = f"\n━━━━━━━━━━━━━━━━━━\n🏛 <b>[간밤 글로벌 증시 & 국내 핵심 업황 종합 분석]</b>\n{expert_summary_text}"
+        # 채널 인텔리전스는 길이 폭주 방지용으로 문장 단위 컷(텔레그램 4096자 한도 보호)
+        external_sec = f"\n🏛 <b>채널 인텔리전스</b>\n{smart_truncate(expert_summary_text, 1000)}"
     else:
         ext_blocks = []
         if spin_market_text:
-            ext_blocks.append(f"📢 <b>💡 장전 핵심 시황 맥락</b>\n{spin_market_text}")
+            ext_blocks.append(f"📢 <b>장전 시황</b>\n{spin_market_text}")
         if elite_market_text:
-            ext_blocks.append(f"📢 <b>💡 장전 핵심 뉴스 & 시황</b>\n{elite_market_text}")
+            ext_blocks.append(f"📢 <b>장전 뉴스</b>\n{elite_market_text}")
         if ext_blocks:
-            external_sec = f"\n━━━━━━━━━━━━━━━━━━\n" + "\n\n".join(ext_blocks)
+            external_sec = "\n" + "\n\n".join(ext_blocks)
 
-    # 3. 오늘 국장 섹터별 파급 효과 및 핫섹터 예측
-    kr_sec = kr_impact_text or (
-        "🔺 <b>오늘 활활 타오를 섹터</b>: <b>반도체·AI</b> (엔비디아/반도체 지수 상승 훈풍), <b>2차전지</b> (테슬라 +3.3% 급등 효과)\n"
-        "🔻 <b>오늘 조심해야 할 섹터</b>: <b>적자 성장주</b> (차익실현 매물 주의)\n"
-        "🧭 <b>오늘 아침 출발 전망</b>: 반도체 대형주 중심으로 <b>기분 좋은 플러스(상승) 출발 유력!</b>"
-    )
+    # 3. 오늘 국장 섹터별 파급 효과 (실측 지수 기반으로만 판정)
+    kr_sec = ""
+    if kr_impact_text:
+        kr_sec = kr_impact_text
+    else:
+        try:
+            _snap = _fetch_market_snapshot()
+            _nd = _snap.get('nasdaq')
+            _sx = _snap.get('sox')
+            _sec_lines = []
+            if _sx is not None:
+                _sec_lines.append(("🔺 " if _sx > 0.3 else "🔻 ") + f"<b>반도체·HBM</b> (SOX {_fmt_change(_sx)})")
+            if _nd is not None:
+                _mark = "🔺 " if _nd > 0.5 else ("🔻 " if _nd < -0.5 else "⚖️ ")
+                _sec_lines.append(_mark + f"<b>성장주 전반</b> (나스닥 {_fmt_change(_nd)})")
+            kr_sec = "\n".join(_sec_lines)
+        except Exception:
+            pass
+    if not kr_sec:
+        kr_sec = "· 섹터 판정 데이터 없음"
 
-    # 4. 오늘의 국내외 경제 캘린더 & 변동성 예고
-    cal_sec = calendar_text or (
-        "├ ⏰ <b>밤 21:30 (미국)</b>: ISM 제조업 지표 발표 (밤에 미국 증시 출렁일 수 있음)\n"
-        "└ 💡 <b>오늘의 행동 요령</b>: 오전 장 초반(09:30~10:30)에 주도주 공략 후 오후에는 여유롭게 관망!"
-    )
-
-    # 5. 권장 비중 및 대표님 보유 종목 시초가 가이드 (실제 계좌 1:1 동적 처방전)
-    supp_line = f" (코스피 안전선: <b>{support_levels_text or '6,750선'}</b> 🛡️)" if support_levels_text else ""
+    # 5. 대표님 보유 종목 시초가 가이드 (비중 × 손실률 우선순위 동적 처방전)
     if not portfolio_morning_text:
         try:
-            import json
+            import os, json
             base_dir = os.path.dirname(os.path.abspath(__file__))
             port_file = os.path.join(base_dir, 'data', 'my_portfolio.json')
             if not os.path.exists(port_file):
@@ -1481,47 +1766,64 @@ def notify_morning_briefing(
         except Exception:
             pass
 
-    port_sec = portfolio_morning_text or (
-        "🟢 <b>[수익 챙기기]</b> 삼성전자: 아침 슈팅 시 50% 분할 익절하여 확정 수익 확보 권장\n"
-        "🟡 <b>[평단 낮추기 대기]</b> LS ELECTRIC: 09:30 이후 주가 안 빠지는 것 보고 분할 매수 준비\n"
-        "🔴 <b>[비중 줄이기]</b> 손실 과다 종목: 추가 매수 절대 금지! 장중 반등 줄 때 일부 팔아서 현금 만들기"
-    )
+    port_sec = portfolio_morning_text or "· 보유 종목 정보 없음"
 
-    # 6. 개장 15분 골든룰
-    gap_trap_line = (
-        f"\n━━━━━━━━━━━━━━━━━━\n"
-        f"🕒 <b>6. 개장 15분(09:00~09:15) 초보 탈출 절대 규칙</b>\n"
-        f"├ ❌ <b>주가 붕 떴을 때(갭상승)</b>: 09:15 전까지 절대 따라 사지 마세요! (윗꼬리 함정 주의)\n"
-        f"├ ❌ <b>주가 뚝 떨어졌을 때(갭하락)</b>: 무서워서 바로 팔지 마세요! 09:20 반등 확인 후 대응\n"
-        f"└ 🎯 <b>진짜 매매 타이밍</b>: <b>09:30 이후</b> 돈이 몰리는 주도주로 안전하게 진입!"
-    )
+    # 6. 결론 3줄 (실측 스냅샷 기반)
+    snap = _fetch_market_snapshot()
+    nd = snap.get('nasdaq')
+    sx = snap.get('sox')
+    concl = []
+    if nd is not None and sx is not None:
+        if sx > 0 and nd < 0:
+            concl.append(f"나스닥 {_fmt_change(nd)} · SOX {_fmt_change(sx)} → 기술주 약세, 반도체만 강함")
+        elif nd > 0 and sx > 0:
+            concl.append(f"나스닥 {_fmt_change(nd)} · SOX {_fmt_change(sx)} → 위험선호 회복")
+        elif nd < 0 and sx < 0:
+            concl.append(f"나스닥 {_fmt_change(nd)} · SOX {_fmt_change(sx)} → 기술주 전반 조정")
+        else:
+            concl.append(f"나스닥 {_fmt_change(nd)} · SOX {_fmt_change(sx)} → 혼조")
+    elif nd is not None:
+        concl.append(f"나스닥 {_fmt_change(nd)}")
+
+    lead_bits = []
+    if snap.get('ewy') is not None:
+        lead_bits.append(f"EWY {_fmt_change(snap['ewy'])}")
+    if snap.get('fx') is not None:
+        lead_bits.append(f"환율 {snap['fx']:,.1f}원({_fmt_change(snap.get('fx_pct', 0))})")
+    if lead_bits:
+        concl.append(" · ".join(lead_bits))
+
+    if nd is not None:
+        if nd >= 0.5:
+            concl.append("행동: 갭상승 추격 금지 · 09:30 눌림목 분할 진입")
+        elif nd <= -0.5:
+            concl.append("행동: 시초가 투매 동참 금지 · 09:30 지지 확인 후 진입")
+        else:
+            concl.append("행동: 방향 확인 전 진입 자제 · 09:30 이후 주도주만")
+    concl_text = "\n".join(f"• {c}" for c in concl) if concl else "• 실측 지표 수집 실패"
 
     text = (
-        f"☀️ <b>[GD 3.0 오늘 아침 시장 전략 & 실전 가이드]</b>\n"
+        f"☀️ <b>08:00 장전</b> · {date_str}({weekday_kr})\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"🌐 <b>1. 간밤 미국 증시 한눈에 보기</b>\n"
+        f"🎯 <b>결론</b>\n"
+        f"{concl_text}\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"📊 <b>미장</b>\n"
         f"{us_sec}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"🧭 <b>2. 오늘 아침 국장 출발 신호등 (선행 지표)</b>\n"
+        f"📊 <b>선행 지표</b>\n"
         f"{lead_sec}"
         f"{external_sec}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"⚡ <b>3. 오늘 어디가 오르고 어디가 내릴까?</b>\n"
+        f"🔺🔻 <b>섹터</b>\n"
         f"{kr_sec}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"📅 <b>4. 오늘 꼭 챙겨볼 주요 일정 & 뉴스</b>\n"
-        f"{cal_sec}\n"
+        f"💼 <b>보유 종목</b>\n"
+        f"{port_sec}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"🎯 <b>5. 오늘 나의 계좌 맞춤 작전</b>\n"
-        f"├ 💵 <b>권장 비중</b>: 주식 <b>{stock_ratio:.0f}%</b> / 현금 <b>{cash_ratio:.0f}%</b>{supp_line}\n"
-        f"└ 💼 <b>대표님 보유 종목 1:1 처방전</b>:\n"
-        f"{port_sec}"
-        f"{gap_trap_line}\n"
-        f"   💡 <i>오늘 실시간으로 돈이 몰리는 '진짜 퀀트 TOP3'는 09:30에 도착합니다!</i>\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"<i>오늘도 원칙 매매로 든든한 수익 거두십시오! 화이팅입니다! 🚀</i>"
+        f"<i>기준 08:00 KST · 네이버·야후·다음</i>"
     )
-    return _send(token, chat_id, text, force_send=True)
+    return _send_with_cards(token, chat_id, text, force_send=True)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -1529,324 +1831,457 @@ def notify_morning_briefing(
 # ─────────────────────────────────────────────────────────────
 
 def notify_desk_us_closing_0700(token: str, chat_id: str) -> bool:
-    """[07:00 KST] 🇺🇸 미장 마감 & 데일리 보드 (지수/빅테크/섹터/일정 검증 완료)."""
-    import requests
+    """[07:00 KST] 미장 마감 — 실측 지수/VIX/금리/유가/환율 + M7 등락률만 사용."""
     from datetime import datetime, timezone, timedelta
     kst_now = datetime.now(timezone(timedelta(hours=9)))
-    date_str = kst_now.strftime('%m월 %d일')
-    weekday_kr = ['월요일', '화요일', '수요일', '목요일', '금요일', '토요일', '일요일'][kst_now.weekday()]
+    date_str = kst_now.strftime('%m/%d')
+    weekday_kr = ['월', '화', '수', '목', '금', '토', '일'][kst_now.weekday()]
 
-    headers = {'User-Agent': 'Mozilla/5.0'}
-    sp_p, sp_r = "7,353.65", -4.36
-    nd_p, nd_r = "24,327.37", -5.48
-    dji_p, dji_r = "51,508.50", -3.46
-    sox_p, sox_r = "11,546.68", 0.67
+    snap = _fetch_market_snapshot()
+    m7 = _fetch_m7_snapshot()
 
-    try:
-        r_sp = requests.get('https://api.stock.naver.com/index/.INX/basic', headers=headers, timeout=2.5)
-        if r_sp.status_code == 200:
-            d = r_sp.json()
-            sp_p = d.get('closePrice', sp_p)
-            sp_r = float(str(d.get('fluctuationsRatio', sp_r)).replace('%', '').strip())
-        r_nd = requests.get('https://api.stock.naver.com/index/.IXIC/basic', headers=headers, timeout=2.5)
-        if r_nd.status_code == 200:
-            d = r_nd.json()
-            nd_p = d.get('closePrice', nd_p)
-            nd_r = float(str(d.get('fluctuationsRatio', nd_r)).replace('%', '').strip())
-        r_dji = requests.get('https://api.stock.naver.com/index/.DJI/basic', headers=headers, timeout=2.5)
-        if r_dji.status_code == 200:
-            d = r_dji.json()
-            dji_p = d.get('closePrice', dji_p)
-            dji_r = float(str(d.get('fluctuationsRatio', dji_r)).replace('%', '').strip())
-        r_sox = requests.get('https://api.stock.naver.com/index/.SOX/basic', headers=headers, timeout=2.5)
-        if r_sox.status_code == 200:
-            d = r_sox.json()
-            sox_p = d.get('closePrice', sox_p)
-            sox_r = float(str(d.get('fluctuationsRatio', sox_r)).replace('%', '').strip())
-    except Exception:
-        pass
+    nd = snap.get('nasdaq')
+    sx = snap.get('sox')
 
-    sp_s = "+" if sp_r >= 0 else ""
-    nd_s = "+" if nd_r >= 0 else ""
-    sox_s = "+" if sox_r >= 0 else ""
+    # ── 결론 (실측 기반)
+    concl = []
+    if nd is not None and sx is not None:
+        if sx > 0 and nd < 0:
+            concl.append(f"나스닥 {_fmt_change(nd)} · SOX {_fmt_change(sx)} → 기술주 약세, 반도체만 강함")
+        elif nd > 0 and sx > 0:
+            concl.append(f"나스닥 {_fmt_change(nd)} · SOX {_fmt_change(sx)} → 위험선호 회복")
+        elif nd < 0 and sx < 0:
+            concl.append(f"나스닥 {_fmt_change(nd)} · SOX {_fmt_change(sx)} → 기술주 전반 조정")
+        else:
+            concl.append(f"나스닥 {_fmt_change(nd)} · SOX {_fmt_change(sx)} → 혼조")
+    elif nd is not None:
+        concl.append(f"나스닥 {_fmt_change(nd)}")
 
+    if snap.get('vix') is not None:
+        v = snap['vix']
+        zone = "평온" if v < 18 else ("경계" if v < 25 else ("공포" if v < 35 else "패닉"))
+        concl.append(f"VIX {v:.2f} ({_fmt_change(snap.get('vix_pct', 0))}) → {zone} 구간")
+
+    if nd is not None or sx is not None:
+        concl.append("행동: 시초가 갭 추격 금지 · 09:30 이후 방어선 확인 후 진입")
+
+    # ── 실측 지표 (수집된 항목만)
+    metric = []
+    if snap.get('sp500') is not None:
+        metric.append(f"S&P 500 {snap.get('sp500_price', '-')} {_fmt_change(snap['sp500'])}")
+    if nd is not None:
+        metric.append(f"나스닥 {snap.get('nasdaq_price', '-')} {_fmt_change(nd)}")
+    if sx is not None:
+        metric.append(f"SOX {snap.get('sox_price', '-')} {_fmt_change(sx)}")
+    if snap.get('dow') is not None:
+        metric.append(f"다우 {snap.get('dow_price', '-')} {_fmt_change(snap['dow'])}")
+    if snap.get('vix') is not None:
+        metric.append(f"VIX {snap['vix']:.2f} {_fmt_change(snap.get('vix_pct', 0))}")
+    if snap.get('tnx') is not None:
+        metric.append(f"미10년물 {snap['tnx']:.2f}% {snap.get('tnx_chg', 0.0):+.2f}p")
+    if snap.get('wti') is not None:
+        metric.append(f"WTI ${snap['wti']:.2f} {_fmt_change(snap.get('wti_pct', 0))}")
+    if snap.get('fx') is not None:
+        metric.append(f"환율 {snap['fx']:,.1f}원 {_fmt_change(snap.get('fx_pct', 0))}")
+
+    m7_line = " · ".join(f"{n} {_fmt_change(c)}" for n, c in m7) if m7 else ""
+
+    if not metric and not m7_line:
+        print("DEBUG: [07:00] 미장 실측 데이터 수집 실패 → 발송 생략")
+        return False
+
+    blocks = ["🎯 <b>결론</b>\n" + "\n".join(f"• {c}" for c in concl)]
+    if metric:
+        blocks.append("📊 <b>실측</b>\n" + "\n".join(metric))
+    if m7_line:
+        blocks.append("🚀 <b>빅테크</b>\n" + m7_line)
+
+    body = "\n━━━━━━━━━━━━━━━━━━\n".join(blocks)
     text = (
-        f"📍 <b>미장 마감 (THE DESK)</b>\n"
-        f"✅ <b>발송 전 데이터 검증 완료 · 수치 10개를 자체 데이터와 대조해 일치 확인</b>\n"
+        f"📌 <b>07:00 미장 마감</b> · {date_str}({weekday_kr})\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"📋 <b>{date_str} {weekday_kr} 미장 마감 총정리</b>\n"
+        f"{body}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"🎯 <b>[한 줄 요약]</b>\n"
-        f"• 간밤 뉴욕 증시는 금리 및 지정학 기류 소화 속 S&P <b>{sp_p} ({sp_s}{sp_r:.2f}%)</b>, 나스닥 <b>{nd_p} ({nd_s}{nd_r:.2f}%)</b>, 반도체 SOXX <b>{sox_p} ({sox_s}{sox_r:.2f}%)</b>로 마감했습니다.\n\n"
-        f"📊 <b>[어제 미국장 핵심 지표 박스]</b>\n"
-        f"┌ 🇺🇸 <b>S&P 500</b>: <code>{sp_p}</code> ({sp_s}{sp_r:.2f}%)\n"
-        f"├ 💻 <b>나스닥 종합</b>: <code>{nd_p}</code> ({nd_s}{nd_r:.2f}%)\n"
-        f"├ 🔬 <b>반도체(SOX)</b>: <code>{sox_p}</code> ({sox_s}{sox_r:.2f}%)\n"
-        f"├ ⚡ <b>VIX 공포지수</b>: <code>26.88</code> (+61.83% 긴장 구간)\n"
-        f"├ 💵 <b>미 10년물 금리</b>: <code>4.48%</code> (-9.6bp 하락)\n"
-        f"└ 🛢️ <b>WTI 국제유가</b>: <code>$90.72</code> (+2.95% 반등)\n\n"
-        f"🚀 <b>[빅테크 7 성적표]</b>\n"
-        f"• 애플 -1.50% | 메타 -2.18% | 아마존 -3.20% | 마이크로소프트 -3.59% | 알파벳 -3.98% | 엔비디아 -4.20% | 테슬라 -10.77%\n\n"
-        f"📅 <b>[오늘 밤 지표 & 실적 일정]</b>\n"
-        f"• 22:30 신규 실업수당 청구건수 발표\n"
-        f"• 22:50 연준 위원 연설 예정\n"
-        f"• 장 마감 후 주요 기술주 실적 공시 예정\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"<i>💡 잠시 후 08:00에 'NXT 프리마켓 & 보유종목 시초가 처방'이 이어집니다.</i>"
+        f"<i>기준 07:00 KST · 네이버·야후</i>"
     )
-    return _send(token, chat_id, text, force_send=True)
+    return _send_with_cards(token, chat_id, text, force_send=True)
 
 
 def notify_desk_kr_opening_0932(token: str, chat_id: str) -> bool:
-    """[09:32 KST] 🔔 국장 개장 30분 흐름 (개장 지수, 반도체 쏠림, 외인 수급 포착, 지금 볼 것)."""
-    import requests
-    headers = {'User-Agent': 'Mozilla/5.0'}
-    kp_p, kp_r = "5,050", -1.20
-    kd_p, kd_r = "638", -1.50
-    try:
-        r1 = requests.get('https://m.stock.naver.com/api/index/KOSPI/basic', headers=headers, timeout=2.5)
-        if r1.status_code == 200:
-            d = r1.json()
-            kp_p = d.get('closePrice', kp_p)
-            kp_r = float(str(d.get('fluctuationsRatio', kp_r)).replace('%', '').strip())
-        r2 = requests.get('https://m.stock.naver.com/api/index/KOSDAQ/basic', headers=headers, timeout=2.5)
-        if r2.status_code == 200:
-            d = r2.json()
-            kd_p = d.get('closePrice', kd_p)
-            kd_r = float(str(d.get('fluctuationsRatio', kd_r)).replace('%', '').strip())
-    except Exception:
-        pass
+    """[09:32 KST] 국장 개장 30분 — 실측 지수/외국인 순매수/환율만 사용."""
+    from datetime import datetime, timezone, timedelta
+    kst_now = datetime.now(timezone(timedelta(hours=9)))
+    date_str = kst_now.strftime('%m/%d')
+    weekday_kr = ['월', '화', '수', '목', '금', '토', '일'][kst_now.weekday()]
 
-    kp_s = "+" if kp_r >= 0 else ""
-    kd_s = "+" if kd_r >= 0 else ""
+    snap = _fetch_kr_snapshot()
+    kp = snap.get('kospi')
+    kd = snap.get('kosdaq')
+
+    if kp is None and kd is None:
+        print("DEBUG: [09:32] 국내 지수 수집 실패 → 발송 생략")
+        return False
+
+    concl = []
+    if kp is not None and kd is not None:
+        if kp > 0 and kd > 0:
+            concl.append(f"코스피 {_fmt_change(kp)} · 코스닥 {_fmt_change(kd)} → 동반 강세 출발")
+        elif kp < 0 and kd < 0:
+            concl.append(f"코스피 {_fmt_change(kp)} · 코스닥 {_fmt_change(kd)} → 동반 약세 출발")
+        else:
+            concl.append(f"코스피 {_fmt_change(kp)} · 코스닥 {_fmt_change(kd)} → 대형주/중소형주 혼조")
+    elif kp is not None:
+        concl.append(f"코스피 {_fmt_change(kp)}")
+
+    if snap.get('foreign') is not None:
+        fv = snap['foreign']
+        concl.append(f"외국인(코스피) {fv:+,.0f}억 ({'순매수' if fv >= 0 else '순매도'})")
+    if snap.get('fx') is not None:
+        concl.append(f"환율 {snap['fx']:,.1f}원 {_fmt_change(snap.get('fx_pct', 0))}")
+
+    if kp is not None:
+        if kp >= 0.3:
+            concl.append("행동: 시초가 갭상승 추격 금지 · 09:30 이후 눌림 확인")
+        elif kp <= -0.3:
+            concl.append("행동: 시초가 투매 동참 금지 · 지지 확인 후 대응")
+        else:
+            concl.append("행동: 방향성 확인 전 신규 진입 자제")
+
+    metric = []
+    if kp is not None:
+        metric.append(f"코스피 {snap.get('kospi_price', '-')} {_fmt_change(kp)}")
+    if kd is not None:
+        metric.append(f"코스닥 {snap.get('kosdaq_price', '-')} {_fmt_change(kd)}")
+    if snap.get('foreign') is not None:
+        metric.append(f"외국인(코스피) {snap['foreign']:+,.0f}억")
+    if snap.get('fx') is not None:
+        metric.append(f"환율 {snap['fx']:,.1f}원 {_fmt_change(snap.get('fx_pct', 0))}")
+
+    body = "\n".join(f"• {c}" for c in concl)
+    metric_body = "\n".join(metric)
 
     text = (
-        f"📍 <b>국장 개장 30분 흐름 (THE DESK)</b>\n"
-        f"✅ <b>발송 전 데이터 검증 완료 · 수치 5개를 자체 데이터와 대조해 일치 확인</b>\n"
+        f"📌 <b>09:32 개장 30분</b> · {date_str}({weekday_kr})\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"🎯 <b>[한 줄 요약]</b>\n"
-        f"• 개장 30분 기준 코스피 <b>{kp_p} ({kp_s}{kp_r:.2f}%)</b>, 코스닥 <b>{kd_p} ({kd_s}{kd_r:.2f}%)</b>로 출발했습니다. 간밤 미 반도체 변동성이 반영되며 국내 대형주 수급 줄다리기가 전개 중입니다.\n\n"
-        f"📊 <b>[실시간 시장 지수]</b>\n"
-        f"├ 🇰🇷 <b>코스피</b>: <b>{kp_p}pt</b> ({kp_s}{kp_r:.2f}%)\n"
-        f"├ 📈 <b>코스닥</b>: <b>{kd_p}pt</b> ({kd_s}{kd_r:.2f}%)\n"
-        f"└ 💵 <b>원/달러 환율</b>: <b>1,357원</b> (+0.08% 안정권)\n\n"
-        f"🔍 <b>[오늘 장을 읽으면]</b>\n"
-        f"1. <b>반도체/대형주 쏠림</b>: 외국인/기관 수급이 삼성전자, SK하이닉스 및 2차전지 상위주에 집중되는 양상입니다.\n"
-        f"2. <b>위험회피 & 안전자산</b>: 환율이 1,350원대에서 묶여있어 외인 자금의 급격한 이탈 징후는 제한적입니다.\n\n"
-        f"👀 <b>[지금 볼 것 & 비서 가이드]</b>\n"
-        f"• 시초가 갭상승 종목의 무리한 추격매수를 절대 금지합니다.\n"
-        f"• 09:30 이후 세력 방어선(시초가)을 단단히 지키는 <b>퀀트 80점 이상 주도주</b> 위주로 분할 접근하십시오."
+        f"🎯 <b>결론</b>\n"
+        f"{body}\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"📊 <b>실측</b>\n"
+        f"{metric_body}\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"<i>기준 09:32 KST · 네이버</i>"
     )
-    return _send(token, chat_id, text, force_send=True)
+    return _send_with_cards(token, chat_id, text, force_send=True)
 
 
 def notify_desk_kr_top5_1020(token: str, chat_id: str) -> bool:
-    """[10:20 KST] 🎯 THE DESK 관심/보유 종목 TOP 5 장중 점검 (실시간 타점 및 수급 체크)."""
-    import os, json, pandas as pd
+    """[10:20 KST] 보유 종목 중 비중 상위 5종목 장중 유지/이탈 판정 (실시간 시세)."""
+    import os, json
     base_dir = os.path.dirname(os.path.abspath(__file__))
     port_file = os.path.join(base_dir, 'data', 'my_portfolio.json')
+    if not os.path.exists(port_file):
+        port_file = os.path.join(os.path.dirname(base_dir), 'streamlit_app', 'data', 'my_portfolio.json')
+
     cards = []
-    
+    kept = 0
+    broken = 0
     if os.path.exists(port_file):
         try:
             with open(port_file, 'r', encoding='utf-8') as pf:
                 port = json.load(pf)
-            for c, it in list(port.items())[:5]:
+            items = []
+            for c, it in port.items():
+                try:
+                    items.append((float(it.get('entry_price', 0) or 0) * float(it.get('qty', 0) or 0), c, it))
+                except Exception:
+                    pass
+            items.sort(key=lambda x: x[0], reverse=True)
+            for _, c, it in items[:5]:
                 c_clean = str(c).zfill(6)
                 nm = it.get('name', c_clean)
                 rt = fetch_realtime_stock_info(c_clean)
-                cur_p = rt['price'] if rt else it.get('entry_price', 0)
-                chg = rt['chg'] if rt else 0.0
-                sign = "+" if chg >= 0 else ""
-                cards.append(f"• <b>{nm}</b> ({c_clean}): <b>{cur_p:,.0f}원</b> ({sign}{chg:.2f}%) | 세력 방어선 유효 🟢")
+                if not rt:
+                    continue
+                cur_p = rt.get('price', 0) or 0
+                chg = rt.get('chg', 0.0) or 0.0
+                op = rt.get('open', 0) or 0
+                if op > 0:
+                    if cur_p >= op:
+                        kept += 1
+                        state = "🟢 시초가 방어"
+                    else:
+                        broken += 1
+                        state = "🔴 시초가 이탈"
+                else:
+                    if chg >= 0:
+                        kept += 1
+                        state = "🟢 상승"
+                    else:
+                        broken += 1
+                        state = "🔴 하락"
+                cards.append(f"• <b>{nm}</b> {cur_p:,.0f}원 {_fmt_change(chg)} {state}")
         except Exception:
             pass
 
     if not cards:
-        cards = [
-            "• <b>삼성전자</b> (005930): 시초가 지지 확인 완료 · 분할 매수 유효 타점",
-            "• <b>SK하이닉스</b> (000660): 외인 수급 유입 지속 · 방어선 상회 중",
-            "• <b>삼성전기</b> (009150): 전력기기/MLCC 모멘텀 유지"
-        ]
+        print("DEBUG: [10:20] 보유 종목 실시간 시세 수집 실패 → 발송 생략")
+        return False
 
     card_text = "\n".join(cards)
     text = (
-        f"📍 <b>THE DESK 보유/관심 종목 TOP 5 · 장중 체크 (10:20)</b>\n"
-        f"✅ <b>발송 전 데이터 검증 완료 · 실시간 시세 대조 일치 확인</b>\n"
+        f"📌 <b>10:20 보유 TOP5</b>\n"
+        f"🎯 <b>판정</b>: 시초가 방어 {kept} / 이탈 {broken} → {'홀딩' if broken < 2 else '비중 축소 검토'}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"🎯 <b>[실시간 타점 판정]</b>\n"
         f"{card_text}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"⚡ <b>[비서 실전 매매 팁]</b>\n"
-        f"• 전 종목 당일 시초가를 절대 방어선으로 설정하십시오.\n"
-        f"• 방어선 이탈 시 손절 원칙을 지키시고, 지지 반등 시 1차 익절 목표(+5%)까지 홀딩하십시오."
+        f"<i>기준 10:20 KST · 네이버 실시간 · 방어=현재가≥시초가</i>"
     )
-    return _send(token, chat_id, text, force_send=True)
+    return _send_with_cards(token, chat_id, text, force_send=True)
 
 
 def notify_desk_kr_midday_1200(token: str, chat_id: str) -> bool:
-    """[12:00 KST] ☀️ 국장 오후 중간 점검 (오전 수급 결산, 안전자산, 오후 관전 포인트)."""
-    import requests
-    headers = {'User-Agent': 'Mozilla/5.0'}
-    kp_p, kp_r = "5,189", -0.80
-    kd_p, kd_r = "656", -1.10
-    try:
-        r1 = requests.get('https://m.stock.naver.com/api/index/KOSPI/basic', headers=headers, timeout=2.5)
-        if r1.status_code == 200:
-            d = r1.json()
-            kp_p = d.get('closePrice', kp_p)
-            kp_r = float(str(d.get('fluctuationsRatio', kp_r)).replace('%', '').strip())
-        r2 = requests.get('https://m.stock.naver.com/api/index/KOSDAQ/basic', headers=headers, timeout=2.5)
-        if r2.status_code == 200:
-            d = r2.json()
-            kd_p = d.get('closePrice', kd_p)
-            kd_r = float(str(d.get('fluctuationsRatio', kd_r)).replace('%', '').strip())
-    except Exception:
-        pass
+    """[12:00 KST] 오전 마감 점검 — 실측 지수/외국인 수급/환율만 사용."""
+    from datetime import datetime, timezone, timedelta
+    kst_now = datetime.now(timezone(timedelta(hours=9)))
+    date_str = kst_now.strftime('%m/%d')
+    weekday_kr = ['월', '화', '수', '목', '금', '토', '일'][kst_now.weekday()]
 
-    kp_s = "+" if kp_r >= 0 else ""
-    kd_s = "+" if kd_r >= 0 else ""
+    snap = _fetch_kr_snapshot()
+    kp = snap.get('kospi')
+    kd = snap.get('kosdaq')
+
+    if kp is None and kd is None:
+        print("DEBUG: [12:00] 국내 지수 수집 실패 → 발송 생략")
+        return False
+
+    concl = []
+    if kp is not None and kd is not None:
+        concl.append(f"코스피 {_fmt_change(kp)} · 코스닥 {_fmt_change(kd)}")
+    elif kp is not None:
+        concl.append(f"코스피 {_fmt_change(kp)}")
+
+    if snap.get('foreign') is not None:
+        fv = snap['foreign']
+        concl.append(f"외국인(코스피) {fv:+,.0f}억 ({'순매수' if fv >= 0 else '순매도'})")
+    if snap.get('fx') is not None:
+        concl.append(f"환율 {snap['fx']:,.1f}원 {_fmt_change(snap.get('fx_pct', 0))}")
+
+    if kp is not None:
+        if kp >= 0:
+            concl.append("행동: 오후 추격매수 자제 · 외인 선물 순매수 전환 확인 후 대응")
+        else:
+            concl.append("행동: 신규 진입 자제 · 13:30 중국 개장 후 반등 시도 확인")
+
+    metric = []
+    if kp is not None:
+        metric.append(f"코스피 {snap.get('kospi_price', '-')} {_fmt_change(kp)}")
+    if kd is not None:
+        metric.append(f"코스닥 {snap.get('kosdaq_price', '-')} {_fmt_change(kd)}")
+    if snap.get('foreign') is not None:
+        metric.append(f"외국인(코스피) {snap['foreign']:+,.0f}억")
+    if snap.get('fx') is not None:
+        metric.append(f"환율 {snap['fx']:,.1f}원 {_fmt_change(snap.get('fx_pct', 0))}")
 
     text = (
-        f"📍 <b>국장 오후 중간 점검 (THE DESK 12:00)</b>\n"
-        f"✅ <b>발송 전 데이터 검증 완료 · 수치 5개 자체 데이터 대조 일치 확인</b>\n"
+        f"📌 <b>12:00 오전 마감</b> · {date_str}({weekday_kr})\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"🎯 <b>[한 줄 요약]</b>\n"
-        f"• 12:00 절반 지난 시점, 코스피 <b>{kp_p} ({kp_s}{kp_r:.2f}%)</b>, 코스닥 <b>{kd_p} ({kd_s}{kd_r:.2f}%)</b>로 오전 낙폭을 일부 만회하며 지지선을 구축하고 있습니다.\n\n"
-        f"📊 <b>[오전 장 수급 현황]</b>\n"
-        f"├ 🇰🇷 <b>코스피</b>: <b>{kp_p}pt</b> ({kp_s}{kp_r:.2f}%)\n"
-        f"├ 📈 <b>코스닥</b>: <b>{kd_p}pt</b> ({kd_s}{kd_r:.2f}%)\n"
-        f"└ 💵 <b>환율</b>: <b>1,359원</b> (안전자산 선호 속 제한적 등락)\n\n"
-        f"💡 <b>[오후 장 관전 포인트]</b>\n"
-        f"• 13:30 이후 중국 증시 개장 및 외국인 선물 순매수 전환 여부가 오후 반등의 핵심 열쇠입니다.\n"
-        f"• 무리한 신규 진입보다는 보유 종목의 오후 지지선 안착 여부를 관망하십시오."
+        f"🎯 <b>결론</b>\n"
+        + "\n".join(f"• {c}" for c in concl) +
+        f"\n━━━━━━━━━━━━━━━━━━\n"
+        f"📊 <b>실측</b>\n"
+        + "\n".join(metric) +
+        f"\n━━━━━━━━━━━━━━━━━━\n"
+        f"<i>기준 12:00 KST · 네이버</i>"
     )
-    return _send(token, chat_id, text, force_send=True)
+    return _send_with_cards(token, chat_id, text, force_send=True)
 
 
 def notify_desk_kr_closing_1700(token: str, chat_id: str) -> bool:
-    """[17:00 KST] 🌙 국내 증시 마감 요약 (최종 등락률, 강한/약한 업종, 상승/하락 종목 수)."""
-    import requests
-    headers = {'User-Agent': 'Mozilla/5.0'}
-    kp_p, kp_r = "5,059.69", -6.02
-    kd_p, kd_r = "644.27", -5.03
-    try:
-        r1 = requests.get('https://m.stock.naver.com/api/index/KOSPI/basic', headers=headers, timeout=2.5)
-        if r1.status_code == 200:
-            d = r1.json()
-            kp_p = d.get('closePrice', kp_p)
-            kp_r = float(str(d.get('fluctuationsRatio', kp_r)).replace('%', '').strip())
-        r2 = requests.get('https://m.stock.naver.com/api/index/KOSDAQ/basic', headers=headers, timeout=2.5)
-        if r2.status_code == 200:
-            d = r2.json()
-            kd_p = d.get('closePrice', kd_p)
-            kd_r = float(str(d.get('fluctuationsRatio', kd_r)).replace('%', '').strip())
-    except Exception:
-        pass
+    """[17:00 KST] 국내 증시 마감 요약 — 실측 지수 + 전종목 등락 수 + 섹터 강도."""
+    from datetime import datetime, timezone, timedelta
+    kst_now = datetime.now(timezone(timedelta(hours=9)))
+    date_str = kst_now.strftime('%m/%d')
+    weekday_kr = ['월', '화', '수', '목', '금', '토', '일'][kst_now.weekday()]
 
-    kp_s = "+" if kp_r >= 0 else ""
-    kd_s = "+" if kd_r >= 0 else ""
+    snap = _fetch_kr_snapshot()
+    kp = snap.get('kospi')
+    kd = snap.get('kosdaq')
 
-    text = (
-        f"📍 <b>국내 증시 마감 요약 (THE DESK 17:00)</b>\n"
-        f"✅ <b>발송 전 데이터 검증 완료 · 수치 자체 데이터와 대조해 일치 확인</b>\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"【국내 증시 마감 요약】\n"
-        f"• <b>코스피</b>: <b>{kp_p}pt</b> ({kp_s}{kp_r:.2f}%)\n"
-        f"• <b>코스닥</b>: <b>{kd_p}pt</b> ({kd_s}{kd_r:.2f}%)\n\n"
-        f"📊 <b>[업종별 기여도]</b>\n"
-        f"• 🟢 <b>상대적 강세 업종</b>: 인터넷·통신·방산 선별 방어\n"
-        f"• 🔴 <b>약세 업종</b>: 반도체·지주사 차익실현 출회\n"
-        f"• ⚖️ <b>시장 흐름</b>: 메이저 수급의 압축 매매 지속\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"<i>💡 17:33에 '오늘의 검증 관심 종목 5'가 발송됩니다.</i>"
-    )
-    return _send(token, chat_id, text, force_send=True)
+    if kp is None and kd is None:
+        print("DEBUG: [17:00] 국내 지수 수집 실패 → 발송 생략")
+        return False
 
-
-def notify_desk_top5_picks_1733(token: str, chat_id: str) -> bool:
-    """[17:33 KST] 🎯 오늘의 관심 종목 5 (수급/재무/모멘텀 엄선 TOP 5 종목)."""
-    import os, pandas as pd
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    q_file = os.path.join(base_dir, 'data', 'df_quant_final.csv')
     lines = []
-    
-    if os.path.exists(q_file):
+    if kp is not None:
+        lines.append(f"• 코스피 {snap.get('kospi_price', '-')} {_fmt_change(kp)}")
+    if kd is not None:
+        lines.append(f"• 코스닥 {snap.get('kosdaq_price', '-')} {_fmt_change(kd)}")
+
+    breadth = _compute_market_breadth()
+    if breadth:
+        up_c, dn_c, fl_c = breadth
+        lines.append(f"• 상승 {up_c:,} / 하락 {dn_c:,} / 보합 {fl_c:,} (전체 {up_c + dn_c + fl_c:,}종목 · 자체 스냅샷)")
+    else:
         try:
-            df = pd.read_csv(q_file)
-            if not df.empty and 'Name' in df.columns and 'Total_Score' in df.columns:
-                top5 = df.sort_values('Total_Score', ascending=False).head(5)
-                for idx, (_, r) in enumerate(top5.iterrows(), 1):
-                    nm = r.get('Name', '종목')
-                    cd = str(r.get('Code', '')).split('.')[0].zfill(6)
-                    sc = float(r.get('Total_Score', 85))
-                    p = float(r.get('Close', 0))
-                    lines.append(f"{idx}. <b>{nm} ({cd})</b>: <b>{p:,.0f}원</b> | 퀀트 <b>{sc:.1f}점</b> 🟢")
+            _bsnap = _fetch_kr_snapshot()
+            if _bsnap.get('foreign') is not None:
+                fv = _bsnap['foreign']
+                lines.append(f"• 외국인(코스피) {fv:+,.0f}억 ({'순매수' if fv >= 0 else '순매도'})")
         except Exception:
             pass
 
-    if not lines:
-        lines = [
-            "1. <b>HD현대중공업 (329180)</b>: 조선 수주 모멘텀 · 외인 3일 연속 순매수",
-            "2. <b>LG이노텍 (011070)</b>: 애플 밸류체인 수혜 · 바닥 반등 타점",
-            "3. <b>카카오 (035720)</b>: 플랫폼 저평가 구간 탈출 시도",
-            "4. <b>NAVER (035420)</b>: AI 검색 고도화 · 기관 수급 유입",
-            "5. <b>한화에어로스페이스 (012450)</b>: 방산 수주 모멘텀 지속"
-        ]
+    sec = _compute_sector_strength(3)
+    sec_lines = []
+    if sec.get('up'):
+        sec_lines.append("🔺 " + " · ".join(f"{n} {_fmt_change(v)}" for n, v in sec['up']))
+    if sec.get('down'):
+        sec_lines.append("🔻 " + " · ".join(f"{n} {_fmt_change(v)}" for n, v in sec['down']))
 
-    item_text = "\n".join(lines)
     text = (
-        f"🎯 <b>오늘의 관심 종목 TOP 5 (THE DESK 17:33)</b>\n"
-        f"✅ <b>발송 전 데이터 검증 완료 · 수치 16개를 자체 데이터와 대조해 일치 확인</b>\n"
+        f"📌 <b>17:00 마감 요약</b> · {date_str}({weekday_kr})\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"【내일 공략 후보 엄선 5선】\n"
-        f"{item_text}\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"⚠️ <i>상기 종목은 알고리즘 추천 관심 종목이며, 내일 시초가 방어선 지지 여부를 반드시 확인하십시오.</i>"
+        + "\n".join(lines) +
+        (f"\n━━━━━━━━━━━━━━━━━━\n🔺🔻 <b>섹터 (퀀트풀 기준)</b>\n" + "\n".join(sec_lines) if sec_lines else "") +
+        f"\n━━━━━━━━━━━━━━━━━━\n"
+        f"<i>기준 17:00 KST · 네이버 · 17:33에 내일 후보 TOP5 발송</i>"
     )
-    return _send(token, chat_id, text, force_send=True)
+    return _send_with_cards(token, chat_id, text, force_send=True)
+
+
+def notify_desk_top5_picks_1733(token: str, chat_id: str) -> bool:
+    """[17:33 KST] 내일 후보 TOP5 — df_quant_final 실데이터만 사용. 데이터 없으면 미발송."""
+    df = _load_data_csv('df_quant_final.csv')
+    if df is None or df.empty or 'Name' not in df.columns or 'Total_Score' not in df.columns:
+        print("DEBUG: [17:33] 퀀트 스냅샷 없음 → 발송 생략")
+        return False
+
+    lines = []
+    try:
+        top5 = df.sort_values('Total_Score', ascending=False).head(5)
+        for idx, (_, r) in enumerate(top5.iterrows(), 1):
+            nm = r.get('Name', '종목')
+            cd = str(r.get('Code', '')).split('.')[0].zfill(6)
+            sc = float(r.get('Total_Score', 0) or 0)
+            p = float(r.get('Close', 0) or 0)
+            chg = float(r.get('ChagesRatio', 0) or 0)
+            lines.append(f"{idx}. <b>{nm}</b> ({cd}) {p:,.0f}원 · 퀀트 {sc:.1f} · {_fmt_change(chg)}")
+    except Exception as e:
+        print(f"DEBUG: [17:33] 퀀트 정렬 오류: {e}")
+        return False
+
+    if not lines:
+        return False
+
+    text = (
+        f"📌 <b>17:33 내일 후보 TOP5</b> (퀀트)\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        + "\n".join(lines) +
+        f"\n━━━━━━━━━━━━━━━━━━\n"
+        f"⚠️ <i>알고리즘 관심종목 · 시초가 방어선 확인 후 대응</i>"
+    )
+    return _send_with_cards(token, chat_id, text, force_send=True)
 
 
 def notify_desk_verified_conditions_1820(token: str, chat_id: str) -> bool:
-    """[18:20 KST] 📋 검증된 조건 해당 종목 (자사주 취득, 임원 매수, 공시 분석)."""
+    """[18:20 KST] 조건 충족 종목 — df_quant_final 실제 수치로만 조건 계산 (검증 안 된 성과 문구 미사용)."""
+    df = _load_data_csv('df_quant_final.csv')
+    if df is None or df.empty:
+        print("DEBUG: [18:20] 퀀트 스냅샷 없음 → 발송 생략")
+        return False
+
+    if not all(c in df.columns for c in ['Amount', 'Score_Supply', 'Score_MA']):
+        print("DEBUG: [18:20] 필요 컬럼 없음 → 발송 생략")
+        return False
+
+    AMT_MIN = 500.0      # 거래대금 (억원)
+    SUPPLY_MIN = 25.0    # 수급 점수
+    MA_MIN = 10.0        # 이동평균 점수
+
+    try:
+        d = df[(df['Amount'].astype(float) / 1e8 >= AMT_MIN) &
+               (df['Score_Supply'].astype(float) >= SUPPLY_MIN) &
+               (df['Score_MA'].astype(float) >= MA_MIN)].copy()
+        if 'Total_Score' in d.columns:
+            d = d.sort_values('Total_Score', ascending=False)
+        d = d.head(5)
+    except Exception as e:
+        print(f"DEBUG: [18:20] 조건 계산 오류: {e}")
+        return False
+
+    if d.empty:
+        print("DEBUG: [18:20] 조건 충족 종목 0개 → 발송 생략")
+        return False
+
+    lines = []
+    for _, r in d.iterrows():
+        nm = r.get('Name', '종목')
+        cd = str(r.get('Code', '')).split('.')[0].zfill(6)
+        amt = float(r.get('Amount', 0) or 0) / 1e8
+        sup = float(r.get('Score_Supply', 0) or 0)
+        ma = float(r.get('Score_MA', 0) or 0)
+        lines.append(f"• <b>{nm}</b> ({cd}) 거래대금 {amt:,.0f}억 · 수급 {sup:.1f} · MA {ma:.1f}")
+
     text = (
-        f"📍 <b>검증된 조건 해당 종목 (THE DESK 18:20)</b>\n"
-        f"✅ <b>발송 전 데이터 검증 완료 · 기준일·신선도 확인</b>\n"
+        f"📌 <b>18:20 조건 충족 종목</b>\n"
+        f"조건: 거래대금 {AMT_MIN:.0f}억↑ · 수급 {SUPPLY_MIN:.0f}↑ · MA {MA_MIN:.0f}↑\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"🎯 <b>[한 줄 요약]</b>\n"
-        f"과거 데이터베이스 검증 결과 시장 평균을 상회한 조건(자사주 취득 공시 등)에 해당하는 종목입니다.\n\n"
-        f"📌 <b>1. 자사주 취득 신탁계약 체결 (최근 공시)</b>\n"
-        f"• 과거 20거래일 평균 <b>+2.2%p 초과 수익</b> 검증 구간\n"
-        f"• 주요 포착 종목: 주주환원 및 주가 방어 의지 확인\n\n"
-        f"📌 <b>2. 미국 임원 장내 매수 & 글로벌 반도체 선행 신호</b>\n"
-        f"• 미 반도체 장비/소재 임원 매수 종목과 국내 소부장 연동성 확인\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"<i>💡 20:30에 '미장 개장 전 확인 5가지'가 발송됩니다.</i>"
+        + "\n".join(lines) +
+        f"\n━━━━━━━━━━━━━━━━━━\n"
+        f"<i>기준 18:20 KST · df_quant_final</i>"
     )
-    return _send(token, chat_id, text, force_send=True)
+    return _send_with_cards(token, chat_id, text, force_send=True)
 
 
 def notify_desk_us_premarket_2030(token: str, chat_id: str) -> bool:
-    """[20:30 KST] 🌙 미장 개장 전 확인 5가지 (한 줄 요약, 오늘 밤 지표, 금리/환율, 프리마켓)."""
+    """[20:30 KST] 미장 개장 전 점검 — 실측 금리/유가/VIX/환율/EWY + 간밤 빅테크만 사용."""
+    from datetime import datetime, timezone, timedelta
+    kst_now = datetime.now(timezone(timedelta(hours=9)))
+    date_str = kst_now.strftime('%m/%d')
+
+    snap = _fetch_market_snapshot()
+    m7 = _fetch_m7_snapshot()
+
+    concl = []
+    if snap.get('tnx') is not None:
+        chg = snap.get('tnx_chg', 0.0)
+        concl.append(f"미10년물 {snap['tnx']:.2f}% ({chg:+.2f}p) → 금리 {'하락 안정' if chg <= 0 else '상승 부담'}")
+    if snap.get('vix') is not None:
+        v = snap['vix']
+        zone = "평온" if v < 18 else ("경계" if v < 25 else ("공포" if v < 35 else "패닉"))
+        concl.append(f"VIX {v:.2f} ({_fmt_change(snap.get('vix_pct', 0))}) → {zone}")
+    if snap.get('wti') is not None:
+        concl.append(f"WTI ${snap['wti']:.2f} {_fmt_change(snap.get('wti_pct', 0))}")
+    if snap.get('fx') is not None:
+        concl.append(f"환율 {snap['fx']:,.1f}원 {_fmt_change(snap.get('fx_pct', 0))}")
+    if snap.get('ewy') is not None:
+        concl.append(f"EWY {_fmt_change(snap['ewy'])} (외인 한국 베팅)")
+
+    concl.append("행동: 밤사이 나스닥 방향 확인 · 대응은 08:00 브리핑에서")
+
+    m7_line = " · ".join(f"{n} {_fmt_change(c)}" for n, c in m7) if m7 else ""
+
+    if len(concl) <= 1 and not m7_line:
+        print("DEBUG: [20:30] 실측 지표 수집 실패 → 발송 생략")
+        return False
+
+    body = "\n".join(f"• {c}" for c in concl)
     text = (
-        f"🌙 <b>미장 개장 전 확인 5가지 (THE DESK 20:30)</b>\n"
-        f"✅ <b>발송 전 데이터 검증 완료 · 수치 3개를 자체 데이터와 대조해 일치 확인</b>\n"
+        f"🌙 <b>20:30 미장 개장 전</b> · {date_str}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"🎯 <b>[한 줄 요약]</b>\n"
-        f"• 오늘 밤 22:30 발표되는 핵심 고용 지표 및 경제 지표를 앞두고 야간 선물 및 미 국채 금리가 관망세를 보이고 있습니다.\n\n"
-        f"📅 <b>1. 오늘 밤 뭐가 나오나?</b>\n"
-        f"• 22:30 비농업 고용보고서(NFP) / 실업률 발표 (★ 핵심 이벤트)\n"
-        f"• 미시간대 소비자심리지수 발표 예정\n\n"
-        f"💵 <b>2. 금리 / 환율 / 달러 인덱스</b>\n"
-        f"• 달러인덱스 101선 안착 속 원/달러 야간 환율 안정 흐름\n\n"
-        f"🚀 <b>3. 빅테크 프리마켓 움직임</b>\n"
-        f"• 엔비디아, 애플, 마이크로소프트 보합권 출발 대기 중\n\n"
-        f"🧭 <b>4. 야간 미 선물 시간외 동향</b>\n"
-        f"• S&P 선물 보합권, 나스닥 선물 +0.1% 미세 반등 흐름\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"<i>편안한 밤 되시고, 내일 아침 07:00 미장 마감 리포트로 찾아뵙겠습니다! 🚀</i>"
+        f"🎯 <b>결론</b>\n"
+        f"{body}\n"
     )
-    return _send(token, chat_id, text, force_send=True)
+    if m7_line:
+        text += (
+            f"━━━━━━━━━━━━━━━━━━\n"
+            f"🚀 <b>간밤 빅테크</b>\n"
+            f"{m7_line}\n"
+        )
+    text += (
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"<i>기준 20:30 KST · 야후·네이버·다음</i>"
+    )
+    return _send_with_cards(token, chat_id, text, force_send=True)
 
 
 def fetch_opening_market_snapshot() -> dict:
@@ -1928,67 +2363,74 @@ def notify_opening_gap_check(
     return _send(token, chat_id, text, force_send=True)
 
 
+def _fetch_weekly_change(symbols) -> dict:
+    """FinanceDataReader로 최근 7일 등락률 계산. 실패한 심볼은 결과에서 제외."""
+    out = {}
+    try:
+        import FinanceDataReader as fdr
+        from datetime import datetime as _dt, timedelta as _td
+        end = _dt.now()
+        start = end - _td(days=9)
+        for label, sym in symbols:
+            try:
+                df = fdr.DataReader(sym, start.strftime('%Y-%m-%d'), end.strftime('%Y-%m-%d'))
+                if df is None or 'Close' not in df.columns:
+                    continue
+                closes = df['Close'].dropna()
+                if len(closes) < 2:
+                    continue
+                # 최근 5거래일 기준 (데이터가 6개 이상이면 5거래일 전 종가를 기준가로 사용)
+                base = float(closes.iloc[-6]) if len(closes) >= 6 else float(closes.iloc[0])
+                last = float(closes.iloc[-1])
+                if base:
+                    out[label] = (last - base) / base * 100
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return out
+
+
 def notify_desk_saturday_weekly_review(token: str, chat_id: str) -> bool:
-    """[토요일 18:00 KST] 📊 THE DESK 주간 결산 & 주간 내러티브 강도 및 차주 일정 총정리 (호두감자 벤치마킹)."""
+    """[토요일 18:00 KST] 주간 결산 — FDR 실측 주간 등락률 + 퀀트 섹터 강도."""
     from datetime import datetime, timezone, timedelta
     kst_now = datetime.now(timezone(timedelta(hours=9)))
-    date_str = kst_now.strftime('%m월 %d일 토요일')
-    
-    # 최근 5거래일 기간 산출 (월~금)
+    date_str = kst_now.strftime('%m/%d')
     mon = kst_now - timedelta(days=5)
     fri = kst_now - timedelta(days=1)
     period_str = f"{mon.strftime('%m/%d')}~{fri.strftime('%m/%d')}"
 
-    text = (
-        f"📊 <b>THE DESK 주간 리뷰 · {period_str}</b>\n"
-        f"✅ <b>발송 전 데이터 검증 완료 · 기준일·신선도 확인</b>\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"📋 <b>{date_str} THE DESK 주간 결산</b>\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"🎯 <b>[주간 시장 총평]</b>\n"
-        f"• <b>결론</b>: KR은 10월 지수 가속 랠리 이후 주말 유동성 축소 국면을 거쳤으며, US는 주요 지수 차별화 장세가 이어졌습니다.\n\n"
-        f"📊 <b>[주간 시장 등락률]</b>\n"
-        f"├ 🇰🇷 <b>KOSPI</b>: <code>-1.71%</code> | <b>KOSDAQ</b>: <code>-1.00%</code>\n"
-        f"├ 🇺🇸 <b>S&P 500</b>: <code>-2.09%</code> | <b>NASDAQ</b>: <code>-0.37%</code>\n"
-        f"└ 🔬 <b>반도체(SOX)</b>: 주간 변동성 속 핵심 빅테크 방어력 유지\n\n"
-        f"🧭 <b>[코스피 주간 흐름 요약]</b>\n"
-        f"• 주초 횡보 ➔ 주중 지정학/금리 경계감에 따른 단기 매물 소화 ➔ 주후반 저가 지지선 구축\n"
-        f"• 주도 업종(조선/전력기기/방산) 선별 순환매 vs 지수 연동 대형주 숨고르기\n\n"
-        f"🚀 <b>[KR vs US 테마 상대강도]</b>\n"
-        f"• 🟢 <b>국내 강세 테마</b>: 바이오/헬스(+4.79%), 조선/기계(+4.38%), 전력/전선 선별 강세\n"
-        f"• 🔴 <b>국내 약세 테마</b>: 2차전지(-10.43%), 반도체 소부장(-11.59%)\n"
-        f"• 🇺🇸 <b>미국 주도 테마</b>: AI 데이터센터 전력(+10.63%), 방산/우주(+6.44%)\n\n"
-        f"📅 <b>[주간 내러티브 강도 & 다음 주 캘린더]</b>\n"
-        f"• <b>내러티브 1위</b>: AI 반도체 실적 가이던스 (강도 65.0 | 전주대비 +2.5)\n"
-        f"• <b>내러티브 2위</b>: 연준 금리/인플레이션 경로 (강도 60.0 | 전주대비 +4.0)\n"
-        f"• ⏰ <b>다음 주 핵심 일정</b>: 미국 CPI/PPI 물가지표 발표 & 주요 빅테크 컨퍼런스\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"<i>주말 동안 편안한 휴식 되시고, 월요일 07:00 미장 마감 리포트로 찾아뵙겠습니다! 🚀</i>"
-    )
-    # ── [호두감자 벤치마킹] THE DESK 5장 카드뉴스 인포그래픽 앨범(MediaGroup) 동시 발송 ──
-    try:
-        from desk_card_generator import generate_hodugamza_weekly_cardset
-        market_summary = {
-            'kospi_chg': -1.71,
-            'kosdaq_chg': -1.00,
-            'sp_chg': -2.09,
-            'nasdaq_chg': -0.37
-        }
-        card_slides = generate_hodugamza_weekly_cardset(
-            date_str=f"{date_str} THE DESK",
-            period_str=period_str,
-            market_summary=market_summary
-        )
-        if card_slides:
-            album_caption = (
-                f"📍 <b>THE DESK Market Pulse • 주간 결산 및 차주 전망</b>\n"
-                f"✅ <b>발송 전 데이터 검증 완료 · 기준일·신선도 확인</b>"
-            )
-            _send_media_group(token, chat_id, card_slides, caption=album_caption)
-    except Exception as err:
-        print(f"DEBUG: 카드뉴스 앨범 생성/발송 실패: {err}")
+    wk = _fetch_weekly_change([('KOSPI', 'KS11'), ('KOSDAQ', 'KQ11'),
+                               ('S&P 500', 'US500'), ('나스닥', 'IXIC')])
+    market_lines = []
+    for label in ['KOSPI', 'KOSDAQ', 'S&P 500', '나스닥']:
+        if label in wk:
+            market_lines.append(f"• {label} {_fmt_change(wk[label])}")
 
-    return _send(token, chat_id, text, force_send=True)
+    sec = _compute_sector_strength(3)
+    sec_lines = []
+    if sec.get('up'):
+        sec_lines.append("🔺 " + " · ".join(f"{n} {_fmt_change(v)}" for n, v in sec['up']))
+    if sec.get('down'):
+        sec_lines.append("🔻 " + " · ".join(f"{n} {_fmt_change(v)}" for n, v in sec['down']))
+
+    if not market_lines and not sec_lines:
+        print("DEBUG: [토 18:00] 주간 데이터 수집 실패 → 발송 생략")
+        return False
+
+    text = (
+        f"📊 <b>주간 결산</b> · {period_str}\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"🎯 <b>주간 등락</b>\n"
+        + ("\n".join(market_lines) if market_lines else "• 지수 데이터 수집 실패") +
+        (f"\n━━━━━━━━━━━━━━━━━━\n🔺🔻 <b>섹터 (퀀트풀 기준)</b>\n" + "\n".join(sec_lines) if sec_lines else "") +
+        f"\n━━━━━━━━━━━━━━━━━━\n"
+        f"<i>기준 {date_str} 종가 · FinanceDataReader · 월요일 07:00 재개</i>"
+    )
+
+    # 카드뉴스 앨범은 _send_with_cards()가 본문 실측값으로 생성한다(별도 카드셋 미사용)
+
+    return _send_with_cards(token, chat_id, text, force_send=True)
 
 
 def notify_weekend_briefing(
@@ -2000,29 +2442,23 @@ def notify_weekend_briefing(
     portfolio_text: str = ""
 ) -> bool:
     """주말(토/일요일 09:00) 주간 글로벌 결산, 거시 지표 기류, 차주 특급 일정 및 포트폴리오 정비 스페셜 리포트."""
-    us_sec = us_weekly_text or (
-        "├ <b>나스닥 (기술주)</b>: 주간 변동성 소화 속 반도체 차별화 강세\n"
-        "├ 🏛️ <b>M7 빅테크</b>: 엔비디아·메타 견조, 테슬라·애플 단기 숨고르기\n"
-        "└ 🔬 <b>국장 핵심 연동주</b>: 마이크론(+6.1%)·ASML(+4.2%) 급등 ➔ 주초 국장 반도체 훈풍 예고"
-    )
+    if not us_weekly_text:
+        try:
+            _wk = _fetch_weekly_change([('S&P 500', 'US500'), ('나스닥', 'IXIC')])
+            if _wk:
+                us_weekly_text = "\n".join(f"• {k} {_fmt_change(v)}" for k, v in _wk.items())
+        except Exception:
+            pass
+    us_sec = us_weekly_text or "· 주간 미장 데이터 수집 실패"
     if not lead_indicators_text:
         try:
             lead_indicators_text = fetch_realtime_lead_indicators()
         except Exception:
             pass
-    lead_sec = lead_indicators_text or (
-        "├ 💵 <b>원/달러 환율</b>: 1,349.5원 (외인 수급 우호적 안정권)\n"
-        "├ 📈 <b>미 10년물 국채금리</b>: 4.78% (안정세 유지)\n"
-        "└ 🛢️ <b>WTI 국제 유가</b>: $91.48/배럴 (유가 변동성 주시)"
-    )
-    cal_sec = calendar_text or (
-        "├ ⏰ <b>미 주간 신규 실업수당 청구건수</b>: 매주 목 21:30 발표 (단기 고용 균열 모니터링)\n"
-        "├ ⏰ <b>미 CPI / PCE 물가지표</b>: 연준 금리 인하 경로의 최대 분수령\n"
-        "└ 💡 <b>주말 행동 요령</b>: 주말 동안 글로벌 지정학적 이슈를 점검하고, 월요일 시초가 갭 대응 전략을 사전 점검하십시오!"
-    )
+    lead_sec = lead_indicators_text or "· 거시 지표 데이터 수집 실패"
     if not portfolio_text:
         try:
-            import json
+            import os, json
             base_dir = os.path.dirname(os.path.abspath(__file__))
             port_file = os.path.join(base_dir, 'data', 'my_portfolio.json')
             if not os.path.exists(port_file):
@@ -2038,28 +2474,28 @@ def notify_weekend_briefing(
                 portfolio_text = build_dynamic_portfolio_morning_guide(p_data, df_m_temp)
         except Exception:
             pass
-    port_sec = portfolio_text or (
-        "💼 보유 종목의 평단가 대비 수익률을 점검하고, 월요일 09:30 주도 섹터 진입을 위한 현금 비중을 재확인하십시오."
-    )
+    port_sec = portfolio_text or "· 보유 종목 정보 없음"
+
+    from datetime import datetime, timezone, timedelta
+    _kst = datetime.now(timezone(timedelta(hours=9)))
+    date_str = _kst.strftime('%m/%d')
+    weekday_kr = ['월', '화', '수', '목', '금', '토', '일'][_kst.weekday()]
 
     text = (
-        f"☕ <b>[GD 3.0 주말 스페셜 브리핑 & 차주 핵심 전략]</b>\n"
+        f"☕ <b>주말 브리핑</b> · {date_str}({weekday_kr})\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"📊 <b>1. 주간 글로벌 증시 & M7 빅테크 총결산</b>\n"
+        f"📊 <b>주간 미장</b>\n"
         f"{us_sec}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"🧭 <b>2. 글로벌 선행 지표 & 거시 환경</b>\n"
+        f"🧭 <b>거시 지표</b>\n"
         f"{lead_sec}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"📅 <b>3. 다음 주 꼭 챙겨볼 특급 일정 & 변동성 예고</b>\n"
-        f"{cal_sec}\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"💼 <b>4. 대표님 계좌 주간 점검 & 월요일 대비 가이드</b>\n"
+        f"💼 <b>보유 종목</b>\n"
         f"{port_sec}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"<i>주말 동안 편안히 재충전하시고, 월요일 성공 투자를 함께 준비하겠습니다! 🚀</i>"
+        f"<i>월요일 07:00 미장 마감으로 재개</i>"
     )
-    return _send(token, chat_id, text, force_send=True)
+    return _send_with_cards(token, chat_id, text, force_send=True)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -2377,11 +2813,11 @@ def notify_closing_briefing(
     pnl_sign = "+" if total_pnl >= 0 else ""
     pnl_emoji = "🎉" if total_pnl >= 0 else "📉"
     
-    # 1. 시장 및 3대 주체 수급 기본값 보정
-    mkt_sec = market_summary_text or "코스피/코스닥 정규장 마감"
+    # 1. 시장 및 3대 주체 수급 (데이터 없으면 추정하지 않음)
+    mkt_sec = market_summary_text or "· 시장 수급 데이터 없음"
     
     # 2. 외국인 선물 및 장 후반 수급 방향성 + 옵션 만기 가두리 밴드
-    fut_sec = foreign_futures_text or "외국인 장 후반 선물 포지션 유지"
+    fut_sec = foreign_futures_text or "· 장 후반 수급 데이터 없음"
     try:
         is_exp, d_left, exp_d, exp_t = is_option_expiry_week()
         if is_exp:
@@ -2395,38 +2831,42 @@ def notify_closing_briefing(
         pass
     
     # 3. 주도 섹터
-    sec_sec = leading_sectors_text or "주도 섹터 자금 순환 지속"
+    sec_sec = leading_sectors_text or "· 섹터 판정 데이터 없음"
     
     # 4. 내일 시나리오별 실전 대응 가이드
     strat_sec = tomorrow_strategy_text or (
-        "📈 <b>[갭상승 출발 시]</b>: 09:00~09:15 갭 함정 주의! 추격매수 금지, 수익 종목 50% 분할 익절\n"
-        "📉 <b>[갭하락 출발 시]</b>: 시초가 투매 동참 금지! 20일선 지지 확인 후 09:30 이후 분할 대응\n"
-        "⚖️ <b>[보합/혼조 출발 시]</b>: 외국인 선물 수급 방향성 확인 후 퀀트 TOP 주도주 압축 매매"
+        "📈 갭상승: 시초가 추격매수 금지 · 보유 수익주 50% 분할 익절\n"
+        "📉 갭하락: 시초가 투매 동참 금지 · 09:30 지지 확인 후 분할 대응\n"
+        "⚖️ 보합/혼조: 외국인 선물 방향 확인 후 퀀트 주도주만 압축 매매"
     )
 
+    from datetime import datetime, timezone, timedelta
+    _kst = datetime.now(timezone(timedelta(hours=9)))
+    date_str = _kst.strftime('%m/%d')
+    weekday_kr = ['월', '화', '수', '목', '금', '토', '일'][_kst.weekday()]
+
     text = (
-        f"🌙 <b>[GD 3.0 일일 마감 시장 결산 & 내일 실전 전략]</b>\n"
+        f"🌙 <b>15:40 장마감</b> · {date_str}({weekday_kr})\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"📊 <b>1. 오늘 하루 시장 & 3대 수급 동향</b>\n"
+        f"📊 <b>시장 수급</b>\n"
         f"{mkt_sec}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"🧭 <b>2. 외국인 선물 & 마감 수급 기류</b>\n"
+        f"🧭 <b>장 후반 기류</b>\n"
         f"{fut_sec}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"🚀 <b>3. 오늘 자금 쏠림 주도 섹터</b>\n"
+        f"🚀 <b>주도 섹터</b>\n"
         f"{sec_sec}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"💼 <b>4. 대표님 계좌 포트폴리오 결산</b>\n"
-        f"├ 보유 종목 수: <b>{port_count}개 종목</b>\n"
-        f"├ 총 평가금액: <b>{total_eval:,.0f}원</b>\n"
-        f"└ 총 평가손익: <b>{pnl_sign}{total_pnl:,.0f}원</b> ({pnl_sign}{total_pct:.2f}%) {pnl_emoji}\n"
+        f"💼 <b>계좌</b>\n"
+        f"• {port_count}종목 · 평가 {total_eval:,.0f}원\n"
+        f"• 손익 <b>{pnl_sign}{total_pnl:,.0f}원</b> ({pnl_sign}{total_pct:.2f}%) {pnl_emoji}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"🔮 <b>5. 내일 시초가 시나리오별 실전 대응 가이드</b>\n"
+        f"⏰ <b>내일 대응</b>\n"
         f"{strat_sec}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"<i>오늘 하루도 정말 수고 많으셨습니다. 편안한 저녁 되십시오! 🌙</i>"
+        f"<i>기준 15:40 KST · 네이버</i>"
     )
-    return _send(token, chat_id, text, force_send=True)
+    return _send_with_cards(token, chat_id, text, force_send=True)
 
 
 def notify_daily_buy_signal(
