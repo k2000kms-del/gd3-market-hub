@@ -12,6 +12,11 @@ on:
         required: false
         default: 'manual test'
 
+# 폴링 실행끼리 겹치면 같은 텔레그램 업데이트를 두 번 처리하므로 직렬화
+concurrency:
+  group: gd3-polling
+  cancel-in-progress: false
+
 jobs:
   telegram-poll:
     runs-on: ubuntu-latest
@@ -61,5 +66,5 @@ jobs:
           git remote set-url origin https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git
           git add data/last_update_id.json streamlit_app/data/last_update_id.json || true
           git diff --staged --quiet || git commit -m "chore: telegram poll state update"
-          git pull --rebase origin main || true
-          git push origin main || true
+          git pull --rebase origin main || (git rebase --abort || true)
+          git push origin main || echo "polling 상태 push 스킵(원격이 더 최신) — 다음 주기에 재시도"

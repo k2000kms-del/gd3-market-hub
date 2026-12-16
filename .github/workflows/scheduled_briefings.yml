@@ -36,6 +36,11 @@ on:
     # ── 7. 📊 [토요일 18:00 KST] 주간 결산 카드뉴스 (UTC 09:00~09:20 토) ──
     - cron: '0,20 9 * * 6'
 
+# 수집 워크플로(collect_data)와 같은 그룹 → 동시 실행 금지(중복 발송·상태 충돌 방지)
+concurrency:
+  group: gd3-briefing
+  cancel-in-progress: false
+
 jobs:
   send-briefing:
     runs-on: ubuntu-latest
@@ -98,5 +103,5 @@ jobs:
           git remote set-url origin https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git
           git add data/last_briefing_state.json streamlit_app/data/last_briefing_state.json || true
           git diff --staged --quiet || git commit -m "chore: 브리핑 발송 상태 업데이트 $(TZ='Asia/Seoul' date +'%Y-%m-%d %H:%M KST')"
-          git pull --rebase origin main || true
-          git push origin main || true
+          git pull --rebase origin main || (git rebase --abort || true)
+          git push origin main || echo "상태 push 스킵(원격이 더 최신) — 중복 발송은 상태 파일이 막음"

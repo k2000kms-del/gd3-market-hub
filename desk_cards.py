@@ -30,10 +30,48 @@ BODY_LH = 34
 BODY_TOP_LIMIT = 972
 
 _FONT_CACHE = {}
+_HANGUL_CACHE = {}
+
+
+def _renders_hangul(font) -> bool:
+    """로드된 폰트가 한글을 실제 글자로 그리는지 확인 (두부 '☐' 판별)."""
+    try:
+        from PIL import Image, ImageDraw
+
+        def _ink(ch):
+            canvas = Image.new('L', (120, 120), 0)
+            ImageDraw.Draw(canvas).text((6, 6), ch, font=font, fill=255)
+            return canvas.tobytes()
+
+        a, b = _ink('가'), _ink('각')
+        return bool(a != b and any(a))
+    except Exception:
+        return False
+
+
+def _hangul_ok(path: str) -> bool:
+    """폰트 파일이 한글 글리프를 실제로 갖고 있는지 검사.
+
+    한글 없는 폰트(DejaVu 등)로 그리면 모든 글자가 '☐'(두부)로 찍혀
+    카드가 통째로 깨지므로, 미지원 폰트는 후보에서 아예 제외한다.
+    """
+    if path in _HANGUL_CACHE:
+        return _HANGUL_CACHE[path]
+    ok = False
+    try:
+        from PIL import ImageFont
+        ok = _renders_hangul(ImageFont.truetype(path, 40))
+    except Exception:
+        ok = False
+    _HANGUL_CACHE[path] = ok
+    return ok
 
 
 def _font(size: int, bold: bool = False):
-    """한글 폰트 로드 (Windows 맑은고딕 → Linux 나눔고딕 → DejaVu 순)."""
+    """한글 폰트 로드 (Windows 맑은고딕 → Linux 나눔고딕 순).
+
+    한글을 지원하지 않는 폰트는 쓰지 않는다(깨진 카드 발송 방지). 없으면 None.
+    """
     key = (size, bold)
     if key in _FONT_CACHE:
         return _FONT_CACHE[key]
@@ -43,21 +81,15 @@ def _font(size: int, bold: bool = False):
         '/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf' if bold else '/usr/share/fonts/truetype/nanum/NanumGothic.ttf',
         '/usr/share/fonts/truetype/nanum/NanumGothic.ttf',
         'C:/Windows/Fonts/NanumGothicBold.ttf' if bold else 'C:/Windows/Fonts/NanumGothic.ttf',
-        '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf' if bold else '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
     ]
     font = None
     for p in candidates:
-        if p and os.path.exists(p):
+        if p and os.path.exists(p) and _hangul_ok(p):
             try:
                 font = ImageFont.truetype(p, size)
                 break
             except Exception:
                 continue
-    if font is None:
-        try:
-            font = ImageFont.load_default()
-        except Exception:
-            font = None
     _FONT_CACHE[key] = font
     return font
 
@@ -412,6 +444,10 @@ def build_slides_from_text(text: str, brand: str = BRAND, date_label: str = None
         from PIL import Image, ImageDraw  # noqa: F401
     except Exception as e:
         print(f'DEBUG: Pillow 미설치 → 카드뉴스 생략: {e}')
+        return []
+    if not _renders_hangul(_font(22)):
+        print('DEBUG: 한글 지원 폰트 없음 → 카드뉴스 생략(텍스트만 발송). '
+              'Linux는 fonts-nanum 설치 필요')
         return []
     try:
         title, sections = parse_message(text)
