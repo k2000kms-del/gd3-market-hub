@@ -1,6 +1,9 @@
 name: Scheduled Market Briefings (Morning & Closing)
 
 on:
+  # 외부 스케줄러(cron-job.org 등)가 정시에 호출할 수 있는 트리거
+  repository_dispatch:
+    types: [briefing, dispatch]
   workflow_dispatch:
     inputs:
       mode:
@@ -73,7 +76,7 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
         run: |
-          MODE="${{ github.event.inputs.mode || 'auto' }}"
+          MODE="${{ github.event.inputs.mode || github.event.client_payload.mode || 'auto' }}"
           case "$MODE" in
             morning)     python cloud_runner.py --force-morning --briefing-only ;;
             us-closing)  python cloud_runner.py --force-us-closing --briefing-only ;;

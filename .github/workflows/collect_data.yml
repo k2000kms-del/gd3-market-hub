@@ -4,17 +4,15 @@ on:
   push:
     branches: [ main ]
   schedule:
-    # 1. ☀️ 아침 출근 모닝 브리핑 & 장전 시황 감시 (KST 07:00 ~ 08:55 = UTC 22:00 ~ 23:55)
-    - cron: '0,15,30,45 22 * * 0-4'
-    - cron: '50,55 22 * * 0-4'
-    - cron: '*/5 23 * * 0-4'
-    # 2. 📈 한국 정규장 실시간 감시 & 5분 수급 누적 (KST 09:00 ~ 15:45 5분마다 = UTC 00:00~06:45)
-    # → 09:00~09:15 개장 15분 및 장중 점핑 양봉/외부 채널 속보 실시간 5분 연속 감시
-    - cron: '*/5 0-5 * * 1-5'
-    - cron: '0,5,10,15,20,25,30,35,40,45 6 * * 1-5'
-    # 3. 🌙 장 마감 최종 결산 및 퀀트 TOP3 정리 (KST 15:50 ~ 16:30 다중 백업 = UTC 06:50 ~ 07:30)
-    - cron: '50,55 6 * * 1-5'
-    - cron: '0,5,10,15,20,30 7 * * 1-5'
+    # ── 수집 주기: 5분 → 10분 (깃허브 스케줄러 큐 포화로 5분 크론의 90%가 누락되던 문제 대응) ──
+    # 1. ☀️ 장전 감시 (KST 07:00 ~ 08:50 = UTC 22:00 ~ 23:50)
+    - cron: '*/10 22 * * 0-4'
+    - cron: '*/10 23 * * 0-4'
+    # 2. 📈 한국 정규장 실시간 감시 & 수급 누적 (KST 09:00 ~ 14:50 = UTC 00:00~05:50)
+    - cron: '*/10 0-5 * * 1-5'
+    # 3. 🌙 장 마감 결산 & 퀀트 정리 (KST 15:00 ~ 17:00 = UTC 06:00 ~ 08:00)
+    - cron: '*/10 6 * * 1-5'
+    - cron: '*/10 7 * * 1-5'
     - cron: '0 8 * * 1-5'
   workflow_dispatch:
 
@@ -40,6 +38,11 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      - name: Install Korean fonts (card news rendering)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y fonts-nanum
+
       - name: Run Market Data Collector
         continue-on-error: true          # ← 데이터 수집 실패해도 텔레그램 알림은 반드시 실행
         env:
@@ -64,10 +67,10 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add data/*.csv data/*.json streamlit_app/data/*.csv streamlit_app/data/*.json
-          git diff --staged --quiet || git commit -m "chore: 시장 데이터 및 수급 5분 자동 업데이트 $(TZ='Asia/Seoul' date +'%Y-%m-%d %H:%M KST')"
+          git diff --staged --quiet || git commit -m "chore: 시장 데이터 및 수급 10분 자동 업데이트 $(TZ='Asia/Seoul' date +'%Y-%m-%d %H:%M KST')"
           git pull --rebase origin main || true
           git push
 
       - name: Summarize execution
         if: always()
-        run: echo "5-minute Cloud Collection & Notification completed successfully!"
+        run: echo "10-minute Cloud Collection & Notification completed successfully!"
