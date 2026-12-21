@@ -1,6 +1,6 @@
 {
-  "last_elite_post_id": "elite_instructor/11443",
-  "last_spin_post_id": "trading_spin/82639",
+  "last_elite_post_id": "elite_instructor/11454",
+  "last_spin_post_id": "trading_spin/82700",
   "last_saja_post_id": "SAJAnote/13885",
   "last_morning_date": "20261211",
   "sent_jumping_codes": [],
@@ -13,15 +13,15 @@
       "stock": "이닉스"
     }
   ],
-  "last_globaletfi_post_id": "globaletfi/23194",
-  "last_kiwoom_semibat_post_id": "kiwoom_semibat/19248",
-  "last_gaoshoukorea_post_id": "gaoshoukorea/66757",
-  "last_sajanote_post_id": "SAJAnote/15239",
-  "last_defence24_post_id": "defence_24/6734",
-  "last_hanaglobal_post_id": "hanaglobalbottomup/9363",
-  "last_hsacademy_post_id": "HS_academy/11245",
-  "last_kimcharger_post_id": "kimcharger/14947",
-  "last_meritzbae_post_id": "meritzbae/2324",
+  "last_globaletfi_post_id": "globaletfi/23218",
+  "last_kiwoom_semibat_post_id": "kiwoom_semibat/19252",
+  "last_gaoshoukorea_post_id": "gaoshoukorea/66785",
+  "last_sajanote_post_id": "SAJAnote/15295",
+  "last_defence24_post_id": "defence_24/6738",
+  "last_hanaglobal_post_id": "hanaglobalbottomup/9369",
+  "last_hsacademy_post_id": "HS_academy/11249",
+  "last_kimcharger_post_id": "kimcharger/14950",
+  "last_meritzbae_post_id": "meritzbae/2326",
   "recent_briefed_posts": [
     {
       "time": 1793974228.2608168,
@@ -41,17 +41,17 @@
   ],
   "last_desk_0700_date": "20261211",
   "last_desk_1733_date": "20261218",
-  "sent_stop_loss_date": "20261218",
+  "sent_stop_loss_date": "20261221",
   "sent_stop_loss_codes": [
-    "010120",
-    "005930",
     "035420",
-    "009150",
     "010170",
+    "009150",
     "417200",
+    "010120",
     "217590",
     "000660",
-    "079550"
+    "079550",
+    "005930"
   ],
   "last_desk_1820_date": "20261218",
   "last_desk_2030_date": "20261218",
