@@ -2,7 +2,14 @@
 
 완성된 브리핑 본문 텍스트를 받아 정사각형(1080x1080) 카드 슬라이드 세트로 변환한다.
 - Pillow 미설치/렌더 실패 시 빈 리스트를 반환하며, 호출측은 텍스트만 발송한다(예외 전파 없음).
-- 본문에 없는 수치를 만들어 넣지 않는다. 텍스트에 있는 문장만 카드로 옮긴다.
+- 본문에 없는 수치를 만들어 넣지 않는다. 텍스트에 있는 문장/수치만 카드로 옮긴다.
+- 한글 글리프가 없는 폰트는 쓰지 않는다(☐ 두부 깨짐 방지). 없으면 카드 생략.
+- 본문의 수치 줄을 자동 판별해 위젯으로 시각화한다:
+    · 실측/지표 줄  → 좌우 방향 막대(상승 빨강 / 하락 파랑) + 등락 배지
+    · 종목 나열 줄  → 칩 그리드 타일
+    · 순위/보유 줄  → 랭킹 카드(번호 배지 + 종목명 + 메타 + 등락 배지)
+    · '행동:' 줄    → 강조 콜아웃 박스
+    · 그 외        → 불릿 텍스트(자동 줄바꿈)
 """
 
 import io
@@ -15,19 +22,29 @@ FOOTER = "출처: GD3 Market Hub · 정보 제공용 · 투자 권유 아님"
 
 W, H = 1080, 1080
 
-COLOR_BG = (11, 18, 32)
-COLOR_CARD = (255, 255, 255)
-COLOR_NAVY = (23, 37, 63)
-COLOR_GOLD = (255, 209, 61)
-COLOR_GOLD_TEXT = (146, 101, 8)
-COLOR_TEXT = (33, 41, 56)
-COLOR_SUB = (116, 128, 146)
-COLOR_LINE = (231, 236, 244)
-COLOR_WATERMARK = (240, 244, 250)
+# ── 다크 터미널 테마 ──
+COLOR_BG = (7, 11, 21)              # 바깥 배경
+COLOR_CARD = (15, 22, 38)           # 카드 본체
+COLOR_PANEL = (24, 35, 58)          # 위젯 패널
+COLOR_PANEL2 = (32, 47, 78)         # 강조 패널
+COLOR_LINE = (40, 55, 84)
+COLOR_TEXT = (233, 239, 248)
+COLOR_SUB = (140, 156, 180)
+COLOR_MUTED = (98, 114, 140)
+COLOR_UP = (255, 99, 99)            # 상승/플러스 (한국식 빨강)
+COLOR_DOWN = (84, 156, 255)         # 하락/마이너스 (파랑)
+COLOR_FLAT = (158, 170, 190)
+COLOR_UP_BG = (78, 28, 38)
+COLOR_DOWN_BG = (22, 42, 78)
+COLOR_ACCENT = (255, 200, 70)       # 골드 포인트
+COLOR_ACCENT_INK = (26, 33, 48)     # 골드 위 글자색
+COLOR_WATERMARK = (26, 38, 62)
 
-BODY_W = 850
-BODY_LH = 34
-BODY_TOP_LIMIT = 972
+PAD_X = 56
+CONTENT_W = W - PAD_X * 2           # 968
+SEC_H = 58                          # 섹션 헤더 높이
+BODY_LH = 32                        # 본문 줄 높이
+BODY_BOTTOM = H - 96                # 본문 하한 (푸터 위)
 
 _FONT_CACHE = {}
 _HANGUL_CACHE = {}
@@ -100,10 +117,8 @@ _EMOJI_RE = re.compile(
     '\U0001F000-\U0001FAFF'
     '\U00002600-\U000027BF'
     '\U00002300-\U000023FF'
-    '\U000025A0-\U000025FF'
     '\U00002900-\U0000297F'
     '\U00002B00-\U00002BFF'
-    '\U00002190-\U000021FF'
     '\U0001F1E6-\U0001F1FF'
     '\U0000FE00-\U0000FE0F'
     '\U000020E3'
@@ -123,6 +138,8 @@ def _clean(line: str) -> str:
     for a, b in _ENTITIES:
         s = s.replace(a, b)
     s = _EMOJI_RE.sub('', s)
+    # NanumGothic 미지원 글리프(두부 방지): ― ▫ ▪
+    s = s.replace('\u2015', '').replace('\u25AB', '').replace('\u25AA', '')
     s = s.replace('\u200b', '').replace('\u200c', '').replace('\u200d', '')
     return s.strip()
 
@@ -166,6 +183,17 @@ def _wrap(meas, text: str, font, max_w: float) -> list:
     if cur.strip():
         out.append(cur.rstrip())
     return out or ['']
+
+
+def _fit(meas, text: str, font, max_w: float) -> str:
+    """한 줄에 안 들어가면 말줄임으로 잘라낸다."""
+    text = text or ''
+    if meas.textlength(text, font=font) <= max_w:
+        return text
+    out = text
+    while out and meas.textlength(out + '…', font=font) > max_w:
+        out = out[:-1]
+    return (out + '…') if out else '…'
 
 
 _DATE_PATTERNS = [
@@ -227,14 +255,22 @@ def parse_message(text: str):
     return title, sections
 
 
-# ── 레이아웃(실제 렌더 높이 기준 페이지 분할) ──
+# ── 실측 수치 타일 추출 ──
 _STAT_VALUE_RE = re.compile(r'^-?\d[\d,]*(?:\.\d+)?(?:%|p|원|달러|엔|억|조)?$')
-_STAT_CHG_RE = re.compile(r'^[▲▼]?[+\-]?\d{1,4}(?:\.\d+)?[%p]?$')
+_STAT_CHG_RE = re.compile(r'^[▲▼―]?[+\-]?\d{1,4}(?:\.\d+)?[%p]?$')
 _STAT_UNIT_RE = re.compile(r'(?:%|p|원|달러|엔|억|조)$')
 
 
+def _to_num(text: str) -> float:
+    m = re.search(r'[+\-]?\d+(?:\.\d+)?', (text or '').replace(',', ''))
+    try:
+        return float(m.group(0)) if m else 0.0
+    except Exception:
+        return 0.0
+
+
 def _extract_stats(sections, limit: int = 3):
-    """'실측' 섹션에서 라벨/값/등락을 뽑아 상단 수치 박스로 승격한다(본문 수치 그대로)."""
+    """'실측' 섹션에서 라벨/값/등락을 뽑아 상단 수치 타일로 승격한다(본문 수치 그대로)."""
     for si, sec in enumerate(sections):
         if '실측' not in (sec.get('title') or ''):
             continue
@@ -252,93 +288,243 @@ def _extract_stats(sections, limit: int = 3):
                     pick = i
             if pick is None:
                 pick = idxs[-1]
-            label = ' '.join(parts[:pick]).strip()
+            label = ' '.join(parts[:pick]).strip().rstrip(':：')
             if not label or len(label) > 14:
                 continue
             chg = ''.join(parts[pick + 1:]) if len(parts) > pick + 1 else ''
             if chg and not _STAT_CHG_RE.match(chg):
                 chg = ''
-            out.append({'label': label, 'value': parts[pick], 'chg': chg, 'si': si, 'li': li})
+            num = _to_num(chg) if chg else _to_num(parts[pick])
+            out.append({'label': label, 'value': parts[pick], 'chg': chg,
+                        'num': num, 'si': si, 'li': li})
             if len(out) >= limit:
                 break
         return out
     return []
 
 
-def _draw_stats(d, y, stats, fonts):
-    if not stats:
-        return 0
-    gap = 12
-    x0, x1 = 68, W - 68
-    n = len(stats)
-    bw = (x1 - x0 - gap * (n - 1)) / n
-    f_lab, f_val, f_chg = fonts
-    for i, st in enumerate(stats):
-        bx = x0 + i * (bw + gap)
-        d.rounded_rectangle([bx, y, bx + bw, y + 96], radius=16, fill=(246, 249, 253),
-                            outline=COLOR_LINE, width=1)
-        d.text((bx + 16, y + 14), st['label'], font=f_lab, fill=COLOR_SUB)
-        d.text((bx + 16, y + 34), st['value'], font=f_val, fill=COLOR_NAVY)
-        chg = st.get('chg') or ''
-        if chg:
-            up = ('▲' in chg) or chg.startswith('+')
-            col = (214, 69, 69) if up else (32, 110, 200)
-            d.text((bx + 16, y + 66), chg, font=f_chg, fill=col)
-    return 118
+# ── 줄 종류 판별 (위젯) ──
+_CHG_COLOR = lambda num: COLOR_UP if num > 0 else (COLOR_DOWN if num < 0 else COLOR_FLAT)
 
 
-def _headline_box_h(meas, headline, date_label):
-    f_head = _font(40, bold=True)
-    n = len(_wrap(meas, headline or BRAND, f_head, 860)[:3])
-    return 24 + (30 if date_label else 0) + n * 52 + 18
+def _parse_metric(line: str):
+    """'라벨 값 등락' 형태의 지표 줄 → 좌우 방향 막대 위젯용 데이터."""
+    s = (line or '').strip()
+    if not s or len(s) > 80:
+        return None
+    chg = ''
+    rest = s
+    m = re.search(r'\s*\(?\s*([▲▼―]?\s*[+\-]\d+(?:\.\d+)?\s*(?:%|p))\s*\)?\s*$', s)
+    if m:
+        chg = re.sub(r'\s+', '', m.group(1))
+        rest = s[:m.start()].rstrip()
+    value = ''
+    label = rest
+    if rest:
+        mv = re.search(r'(?:^|\s)([+\-]?[$]?[\d,]+(?:\.\d+)?\s*(?:%|p|원|억|조|달러|엔)?)$', rest)
+        if mv and any(ch.isdigit() for ch in mv.group(1)):
+            value = mv.group(1).strip()
+            label = rest[:mv.start()].rstrip()
+    label = label.strip().rstrip(':：').strip()
+    if not label or len(label) > 26:
+        return None
+    if label[0].isdigit() or '·' in label or ',' in label or '%' in label:
+        return None
+    if not chg and not value:
+        return None
+    # 값 없이 등락만 있는 줄은 라벨이 단순 토큰이어야 한다(문장 오판 방지)
+    if chg and not value and (' ' in label or '(' in label):
+        return None
+    num = _to_num(chg) if chg else _to_num(value)
+    return {'label': label, 'value': value, 'chg': chg, 'num': num}
 
 
-def _make_blocks(meas, sections):
-    """섹션 → 렌더 블록(줄바꿈 결과까지 미리 확정)."""
-    f_body = _font(22, bold=False)
-    blocks = []
-    for sec in sections:
-        title = sec.get('title') or ''
-        rows = [_wrap(meas, ln, f_body, BODY_W) for ln in (sec.get('lines') or [])]
-        rows = [r for r in rows if r and r[0]]
-        h = (48 if title else 0) + sum(len(r) for r in rows) * BODY_LH + 28
-        blocks.append({'title': title, 'rows': rows, 'h': h})
-    return blocks
+def _parse_chips(line: str):
+    """'이름 ▲+0.7%, 이름 ▼-0.5% ...' 나열 줄 → 칩 타일 그리드 데이터."""
+    s = (line or '').strip()
+    if not s or len(s) > 400:
+        return None
+    label = ''
+    body = s
+    for sep in (': ', '：'):
+        if sep in s:
+            head, tail = s.split(sep, 1)
+            if 0 < len(head) <= 20 and tail.count('%') >= 2:
+                label, body = head.strip(), tail.strip()
+            break
+    parts = [p.strip() for p in re.split(r'\s+·\s+|,\s+', body) if p.strip()]
+    if len(parts) < 2:
+        return None
+    chips = []
+    for p in parts:
+        m = re.match(r'^(.+?)\s+([▲▼]?)\s*([+\-]\d+(?:\.\d+)?)\s*%$', p)
+        if not m:
+            return None
+        name = m.group(1).strip()
+        if not name or len(name) > 16:
+            return None
+        arrow = m.group(2) or ('▲' if m.group(3).startswith('+') else '▼')
+        chg = f'{arrow}{m.group(3)}%'
+        chips.append({'name': name, 'chg': chg, 'num': _to_num(chg)})
+    return {'label': label, 'chips': chips}
 
 
-def _split_block(block, cap):
-    """블록이 한 페이지를 넘으면 줄 단위로 쪼갠다(내용 유실 방지)."""
-    title = block.get('title') or ''
-    rows = block.get('rows') or []
-    chunks, cur, used = [], [], (48 if title else 0)
-    for row in rows:
-        rh = len(row) * BODY_LH
-        if cur and used + rh + 28 > cap:
-            chunks.append((title, cur, used + 28))
-            title = (title + ' (계속)') if title else ''
-            cur, used = [], (48 if title else 0)
-        cur.append(row)
-        used += rh
-    if cur:
-        chunks.append((title, cur, used + 28))
-    return [{'title': t, 'rows': r, 'h': h} for t, r, h in chunks]
+def _parse_rank(line: str):
+    """'1. 종목명 (코드) 가격 · 점수 · 등락' / '종목명 가격 등락 사유' → 랭킹 카드."""
+    s = (line or '').strip()
+    if not s or len(s) > 170:
+        return None
+    num = None
+    body = s
+    m = re.match(r'^(\d+)\.\s+(.+)$', s)
+    if m:
+        num = int(m.group(1))
+        body = m.group(2).strip()
+    if num is None:
+        has_code = bool(re.search(r'\(\d{6}\)', body))
+        if not (has_code or re.search(r'\d[\d,]*원', body)):
+            return None
+        if not (has_code or ('시초가' in body or '이탈' in body or '방어' in body)):
+            return None
+    mn = (re.match(r'^(.+?)\s*(?=\(\d{6}\))', body)
+          or re.match(r'^(.+?)\s*(?=\d[\d,]*원)', body))
+    if not mn:
+        return None
+    name = mn.group(1).strip()
+    if not name or len(name) > 24 or any(ch.isdigit() for ch in name):
+        return None
+    rest = body[mn.end():].strip()
+    chg = ''
+    numval = 0.0
+    mc = re.search(r'[▲▼]?\s*[+\-]\d+(?:\.\d+)?\s*%', rest)
+    if mc:
+        chg = re.sub(r'\s+', '', mc.group(0))
+        numval = _to_num(chg)
+        rest = (rest[:mc.start()] + ' ' + rest[mc.end():]).strip()
+    meta = re.sub(r'\s+', ' ', rest).strip(' ·,')
+    meta = meta.replace(' )', ')')
+    return {'num': num, 'name': name, 'meta': meta, 'chg': chg,
+            'numval': numval, 'kind': 'rank', 'h': 74}
+
+
+def _build_section(meas, sec):
+    """섹션 → 렌더 블록(타입별 행 + 높이 계산 완료)."""
+    f_body = _font(21)
+    f_call = _font(21, bold=True)
+    title = sec.get('title') or ''
+    lines = sec.get('lines') or []
+    rows, metrics = [], []
+    rank_auto = 0
+    for ln in lines:
+        if '행동' in ln and (':' in ln or '：' in ln) and len(ln) >= 12:
+            wl = _wrap(meas, ln, f_call, CONTENT_W - 68)
+            rows.append({'kind': 'callout', 'lines': wl, 'h': len(wl) * 32 + 36})
+            continue
+        rk = _parse_rank(ln)
+        if rk:
+            if rk['num'] is None:
+                rank_auto += 1
+                rk['num'] = rank_auto
+            rows.append(rk)
+            continue
+        ch = _parse_chips(ln)
+        if ch:
+            items = ch['chips']
+            for k in range(0, len(items), 2):
+                row = {'kind': 'chips', 'items': items[k:k + 2], 'h': 54}
+                if k == 0 and ch['label']:
+                    row['label'] = ch['label']
+                    row['h'] = 88
+                rows.append(row)
+            continue
+        mt = _parse_metric(ln)
+        if mt:
+            row = {'kind': 'metric', 'item': mt, 'h': 46}
+            rows.append(row)
+            metrics.append(row)
+            continue
+        wl = _wrap(meas, ln, f_body, CONTENT_W - 44)
+        rows.append({'kind': 'text', 'lines': wl, 'h': len(wl) * 32 + 6})
+    if metrics:
+        max_abs = max((abs(r['item']['num']) for r in metrics if r['item'].get('chg')), default=0)
+        for r in metrics:
+            r['max_abs'] = max_abs
+    h = (SEC_H if title else 0) + sum(r['h'] for r in rows) + 8
+    return {'title': title, 'rows': rows, 'h': h}
+
 
 
 def _paginate(blocks, cap):
+    """블록들을 페이지에 흘려 담는다. 공간이 모자라면 행 단위로 이어 붙인다."""
     pages, cur, used = [], [], 0
     for block in blocks:
-        chunks = _split_block(block, cap) if block['h'] > cap else [block]
-        for c in chunks:
-            if cur and used + c['h'] > cap:
+        if block['h'] <= cap - used:
+            cur.append(block)
+            used += block['h']
+            continue
+        title = block.get('title') or ''
+        rows = block.get('rows') or []
+        cur_title = title
+        i, first = 0, True
+        while i < len(rows) or (first and not rows):
+            hdr = SEC_H if cur_title else 0
+            need = hdr + (rows[i]['h'] if i < len(rows) else 0)
+            if cur and used + need > cap:
                 pages.append(cur)
                 cur, used = [], 0
-            cur.append(c)
-            used += c['h']
+                if cur_title and not cur_title.endswith('(계속)'):
+                    cur_title = cur_title + ' (계속)'
+                hdr = SEC_H if cur_title else 0
+            piece = {'title': cur_title, 'rows': [], 'h': hdr}
+            cur.append(piece)
+            used += hdr
+            first = False
+            while i < len(rows) and used + rows[i]['h'] <= cap:
+                piece['rows'].append(rows[i])
+                piece['h'] += rows[i]['h']
+                used += rows[i]['h']
+                i += 1
+            if i < len(rows) and not piece['rows']:
+                # 한 행이 페이지보다 큰 예외 상황: 잘라내지 않고 그대로 담는다
+                piece['rows'].append(rows[i])
+                piece['h'] += rows[i]['h']
+                used += rows[i]['h']
+                i += 1
+            if i < len(rows):
+                pages.append(cur)
+                cur, used = [], 0
+                if cur_title and not cur_title.endswith('(계속)'):
+                    cur_title = cur_title + ' (계속)'
     if cur:
         pages.append(cur)
     return pages or [[]]
 
 
+# ── 레이아웃 계산 ──
+def _layout(meas, headline, date_label, stats):
+    f_head = _font(42, bold=True)
+    lines = _wrap(meas, headline or BRAND, f_head, CONTENT_W - 8)[:3]
+    y = 56
+    brand_y = y
+    y += 30 + 14
+    date_y = None
+    if date_label:
+        date_y = y
+        y += 34 + 12
+    head_y = y
+    y += len(lines) * 54 + 10
+    accent_y = y
+    y += 6 + 22
+    stats_y = None
+    if stats:
+        stats_y = y
+        y += 108 + 16
+    return {'lines': lines, 'brand_y': brand_y, 'date_y': date_y,
+            'head_y': head_y, 'accent_y': accent_y, 'stats_y': stats_y,
+            'body_top': y}
+
+
+# ── 그리기 ──
 def _paste_watermark(im):
     try:
         from PIL import Image, ImageDraw
@@ -349,7 +535,7 @@ def _paste_watermark(im):
         for i in range(5):
             for j in range(2):
                 ld.text((70 + j * 640, 140 + i * 330), BRAND, font=f,
-                        fill=(COLOR_WATERMARK[0], COLOR_WATERMARK[1], COLOR_WATERMARK[2], 70))
+                        fill=COLOR_WATERMARK + (85,))
         layer = layer.rotate(24, resample=Image.BICUBIC, expand=False)
         crop = layer.crop(((S - W) // 2, (S - H) // 2, (S + W) // 2, (S + H) // 2))
         im.paste(crop, (0, 0), crop)
@@ -357,79 +543,204 @@ def _paste_watermark(im):
         pass
 
 
-def _render_page(blocks, page_no, total, brand, date_label, headline, footer,
-                 start_no, top_y, stats=None):
+def _draw_stats(d, y, stats):
+    if not stats:
+        return
+    gap = 14
+    n = len(stats)
+    bw = (CONTENT_W - gap * (n - 1)) / n
+    f_lab = _font(15)
+    f_val = _font(26, bold=True)
+    f_chg = _font(16, bold=True)
+    max_abs = max((abs(s.get('num', 0)) for s in stats if s.get('chg')), default=0) or 1
+    for i, st in enumerate(stats):
+        x0 = PAD_X + i * (bw + gap)
+        d.rounded_rectangle([x0, y, x0 + bw, y + 108], radius=20, fill=COLOR_PANEL)
+        d.text((x0 + 18, y + 14), _fit(d, st['label'], f_lab, bw - 36),
+               font=f_lab, fill=COLOR_SUB, anchor='la')
+        d.text((x0 + 18, y + 36), _fit(d, st['value'], f_val, bw - 36),
+               font=f_val, fill=COLOR_TEXT, anchor='la')
+        chg = st.get('chg') or ''
+        if chg:
+            col = _CHG_COLOR(st.get('num', 0))
+            d.text((x0 + 18, y + 74), chg, font=f_chg, fill=col, anchor='la')
+            ratio = min(1.0, abs(st.get('num', 0)) / max_abs)
+            track_w = bw - 36
+            d.rounded_rectangle([x0 + 18, y + 96, x0 + 18 + track_w, y + 101],
+                                radius=3, fill=COLOR_PANEL2)
+            if ratio > 0.02:
+                d.rounded_rectangle([x0 + 18, y + 96, x0 + 18 + track_w * ratio, y + 101],
+                                    radius=3, fill=col)
+
+
+def _draw_row(d, y, row):
+    kind = row.get('kind')
+    if kind == 'metric':
+        it = row['item']
+        cy = y + 22
+        f_lab = _font(20, bold=True)
+        f_val = _font(16)
+        f_chg = _font(19, bold=True)
+        chg = it.get('chg') or ''
+        num = it.get('num', 0)
+        col = _CHG_COLOR(num)
+        d.text((PAD_X + 18, cy), _fit(d, it['label'], f_lab, 250),
+               font=f_lab, fill=COLOR_TEXT, anchor='lm')
+        if chg:
+            if it.get('value'):
+                d.text((PAD_X + 284, cy), _fit(d, it['value'], f_val, 170),
+                       font=f_val, fill=COLOR_SUB, anchor='lm')
+            bx0, bx1 = PAD_X + 496, PAD_X + 790
+            cx = (bx0 + bx1) / 2
+            half = (bx1 - bx0) / 2
+            d.rounded_rectangle([bx0, cy - 5, bx1, cy + 5], radius=5, fill=COLOR_PANEL)
+            max_abs = row.get('max_abs') or 0
+            ratio = min(1.0, abs(num) / max_abs) if max_abs else 0
+            if ratio > 0.02:
+                w = half * ratio
+                if num > 0:
+                    d.rounded_rectangle([cx, cy - 5, cx + w, cy + 5], radius=5, fill=col)
+                elif num < 0:
+                    d.rounded_rectangle([cx - w, cy - 5, cx, cy + 5], radius=5, fill=col)
+            d.text((W - PAD_X - 8, cy), chg, font=f_chg, fill=col, anchor='rm')
+        else:
+            if it.get('value'):
+                d.text((W - PAD_X - 8, cy), it['value'], font=f_chg, fill=col, anchor='rm')
+        d.line([PAD_X + 10, y + 45, W - PAD_X - 10, y + 45], fill=COLOR_LINE, width=1)
+    elif kind == 'chips':
+        gap = 12
+        cw = (CONTENT_W - gap) / 2
+        f_name = _font(18, bold=True)
+        f_chg = _font(17, bold=True)
+        off = 0
+        if row.get('label'):
+            d.rounded_rectangle([PAD_X + 14, y + 11, PAD_X + 20, y + 29], radius=3, fill=COLOR_ACCENT)
+            d.text((PAD_X + 32, y + 20), row['label'], font=_font(19, bold=True),
+                   fill=COLOR_ACCENT, anchor='lm')
+            off = 34
+        for i, it in enumerate(row.get('items') or []):
+            x0 = PAD_X + i * (cw + gap)
+            cy = y + off + 22
+            d.rounded_rectangle([x0, y + off, x0 + cw, y + off + 44], radius=14, fill=COLOR_PANEL)
+            d.text((x0 + 18, cy), _fit(d, it['name'], f_name, cw - 150),
+                   font=f_name, fill=COLOR_TEXT, anchor='lm')
+            d.text((x0 + cw - 16, cy), it['chg'], font=f_chg,
+                   fill=_CHG_COLOR(it.get('num', 0)), anchor='rm')
+    elif kind == 'rank':
+        x0, x1 = PAD_X, W - PAD_X
+        d.rounded_rectangle([x0, y, x1, y + 66], radius=16, fill=COLOR_PANEL)
+        cy = y + 33
+        d.rounded_rectangle([x0 + 14, cy - 17, x0 + 48, cy + 17], radius=10, fill=COLOR_ACCENT)
+        d.text((x0 + 31, cy), str(row.get('num') or ''), font=_font(19, bold=True),
+               fill=COLOR_ACCENT_INK, anchor='mm')
+        chg = row.get('chg') or ''
+        numval = row.get('numval', 0)
+        chip_w = 0
+        if chg:
+            f_c = _font(18, bold=True)
+            tw = d.textlength(chg, font=f_c)
+            pw = tw + 28
+            px1 = x1 - 16
+            px0 = px1 - pw
+            bg = COLOR_UP_BG if numval > 0 else (COLOR_DOWN_BG if numval < 0 else COLOR_PANEL2)
+            d.rounded_rectangle([px0, cy - 16, px1, cy + 16], radius=10, fill=bg)
+            d.text(((px0 + px1) / 2, cy), chg, font=f_c,
+                   fill=_CHG_COLOR(numval), anchor='mm')
+            chip_w = pw + 10
+        name_x = x0 + 62
+        name_max = x1 - 16 - chip_w - name_x - 8
+        d.text((name_x, y + 22), _fit(d, row.get('name') or '', _font(24, bold=True), max(60, name_max)),
+               font=_font(24, bold=True), fill=COLOR_TEXT, anchor='lm')
+        if row.get('meta'):
+            d.text((name_x, y + 47), _fit(d, row['meta'], _font(17), x1 - 20 - name_x),
+                   font=_font(17), fill=COLOR_SUB, anchor='lm')
+    elif kind == 'callout':
+        lines = row.get('lines') or []
+        h = row['h'] - 6
+        d.rounded_rectangle([PAD_X, y, W - PAD_X, y + h], radius=16, fill=COLOR_PANEL2)
+        d.rounded_rectangle([PAD_X, y, PAD_X + 8, y + h], radius=4, fill=COLOR_ACCENT)
+        ty = y + 16
+        f_call = _font(21, bold=True)
+        for ln in lines:
+            d.text((PAD_X + 28, ty + 16), ln, font=f_call, fill=COLOR_TEXT, anchor='lm')
+            ty += 32
+    else:  # text
+        ty = y + 3
+        f_body = _font(21)
+        for i, ln in enumerate(row.get('lines') or []):
+            if i == 0:
+                d.ellipse([PAD_X + 14, ty + 11, PAD_X + 22, ty + 19], fill=COLOR_ACCENT)
+            d.text((PAD_X + 34, ty + 16), ln, font=f_body, fill=COLOR_TEXT, anchor='lm')
+            ty += 32
+
+
+def _render_page(layout, blocks, page_no, total, brand, date_label, footer,
+                 start_no, stats):
     from PIL import Image, ImageDraw
     im = Image.new('RGB', (W, H), COLOR_BG)
     d = ImageDraw.Draw(im)
-    d.rounded_rectangle([34, 34, W - 34, H - 34], radius=32, fill=COLOR_CARD)
+    d.rounded_rectangle([28, 28, W - 28, H - 28], radius=36, fill=COLOR_CARD,
+                        outline=COLOR_LINE, width=2)
     _paste_watermark(im)
 
-    f_brand = _font(21, bold=True)
-    f_badge = _font(19, bold=True)
-    f_date = _font(20, bold=True)
-    f_head = _font(40, bold=True)
-    f_sec = _font(25, bold=True)
-    f_sec_c = _font(21, bold=True)
-    f_num = _font(18, bold=True)
-    f_body = _font(22, bold=False)
-    f_foot = _font(15, bold=False)
-
-    # 상단 브랜드 + 슬라이드 번호
-    y = 64
-    d.text((68, y), brand, font=f_brand, fill=COLOR_NAVY)
+    # 헤더: 브랜드 + 페이지 배지
+    by = layout['brand_y']
+    d.rounded_rectangle([PAD_X, by + 4, PAD_X + 16, by + 20], radius=5, fill=COLOR_ACCENT)
+    d.text((PAD_X + 26, by + 12), brand, font=_font(21, bold=True),
+           fill=COLOR_ACCENT, anchor='lm')
     badge = f'{page_no}/{total}'
+    f_badge = _font(18, bold=True)
     bw = d.textlength(badge, font=f_badge) + 30
-    d.rounded_rectangle([W - 68 - bw, y - 3, W - 68, y + 29], radius=16, fill=COLOR_NAVY)
-    d.text((W - 68 - bw + 15, y + 1), badge, font=f_badge, fill=(255, 255, 255))
+    bx1 = W - PAD_X
+    d.rounded_rectangle([bx1 - bw, by, bx1, by + 28], radius=14, fill=COLOR_PANEL2)
+    d.text((bx1 - bw / 2, by + 14), badge, font=f_badge, fill=COLOR_TEXT, anchor='mm')
 
-    # 헤드라인 (노란 스티커 박스)
-    box_y0 = 112
-    head_lines = _wrap(d, headline or brand, f_head, 860)[:3]
-    box_h = 24 + (30 if date_label else 0) + len(head_lines) * 52 + 18
-    d.rounded_rectangle([64, box_y0, W - 64, box_y0 + box_h], radius=22, fill=COLOR_GOLD)
-    ty = box_y0 + 16
-    if date_label:
-        d.text((88, ty), date_label, font=f_date, fill=COLOR_GOLD_TEXT)
-        ty += 30
-    for ln in head_lines:
-        d.text((88, ty), ln, font=f_head, fill=COLOR_NAVY)
-        ty += 52
+    # 날짜 칩
+    if date_label and layout.get('date_y') is not None:
+        dy = layout['date_y']
+        f_date = _font(18, bold=True)
+        tw = d.textlength(date_label, font=f_date)
+        d.rounded_rectangle([PAD_X, dy, PAD_X + tw + 28, dy + 34], radius=12, fill=COLOR_ACCENT)
+        d.text((PAD_X + 14, dy + 17), date_label, font=f_date,
+               fill=COLOR_ACCENT_INK, anchor='lm')
 
-    y = box_y0 + box_h + 18
+    # 헤드라인
+    hy = layout['head_y']
+    f_head = _font(42, bold=True)
+    for ln in layout['lines']:
+        d.text((PAD_X, hy + 27), ln, font=f_head, fill=COLOR_TEXT, anchor='lm')
+        hy += 54
+    ay = layout['accent_y']
+    d.rounded_rectangle([PAD_X, ay, PAD_X + 72, ay + 6], radius=3, fill=COLOR_ACCENT)
+
     if stats:
-        y += _draw_stats(d, y, stats, (_font(15, bold=False), _font(23, bold=True), _font(15, bold=True)))
-        y += 16
+        _draw_stats(d, layout['stats_y'], stats)
 
-    y = top_y
-    drawn = 0
+    y = layout['body_top']
+    sec_no = start_no
+    f_sec = _font(26, bold=True)
     for block in blocks:
         title = block.get('title') or ''
-        rows = block.get('rows') or []
-        is_cont = title.endswith('(계속)')
         if title:
-            if is_cont:
-                d.text((78, y + 6), title, font=f_sec_c, fill=COLOR_SUB)
+            if title.endswith('(계속)'):
+                d.text((PAD_X + 8, y + 24), title, font=_font(19, bold=True),
+                       fill=COLOR_SUB, anchor='lm')
             else:
-                d.rounded_rectangle([68, y, 108, y + 38], radius=11, fill=COLOR_NAVY)
-                num = str(start_no + drawn)
-                drawn += 1
-                nw = d.textlength(num, font=f_num)
-                d.text((88 - nw / 2, y + 8), num, font=f_num, fill=(255, 255, 255))
-                d.text((122, y + 5), title, font=f_sec, fill=COLOR_NAVY)
-            y += 48
-        for row in rows:
-            for k, part in enumerate(row):
-                if k == 0:
-                    d.ellipse([80, y + 13, 88, y + 21], fill=COLOR_SUB)
-                d.text((104, y), part, font=f_body, fill=COLOR_TEXT)
-                y += BODY_LH
-        y += 12
-        d.line([68, y, W - 68, y], fill=COLOR_LINE, width=1)
-        y += 16
+                d.rounded_rectangle([PAD_X, y + 4, PAD_X + 40, y + 44], radius=12, fill=COLOR_ACCENT)
+                d.text((PAD_X + 20, y + 24), str(sec_no), font=_font(20, bold=True),
+                       fill=COLOR_ACCENT_INK, anchor='mm')
+                d.text((PAD_X + 56, y + 24), _fit(d, title, f_sec, CONTENT_W - 60),
+                       font=f_sec, fill=COLOR_TEXT, anchor='lm')
+                sec_no += 1
+            y += SEC_H
+        for row in block.get('rows') or []:
+            _draw_row(d, y, row)
+            y += row['h']
+        y += 8
 
-    d.line([68, H - 92, W - 68, H - 92], fill=COLOR_LINE, width=1)
-    d.text((68, H - 74), footer, font=f_foot, fill=COLOR_SUB)
+    # 푸터
+    d.line([PAD_X, H - 74, W - PAD_X, H - 74], fill=COLOR_LINE, width=1)
+    d.text((PAD_X, H - 52), footer, font=_font(14), fill=COLOR_MUTED, anchor='lm')
 
     buf = io.BytesIO()
     im.save(buf, format='JPEG', quality=92, optimize=True)
@@ -453,8 +764,7 @@ def build_slides_from_text(text: str, brand: str = BRAND, date_label: str = None
         title, sections = parse_message(text)
         if not sections:
             return []
-        meas_img = Image.new('RGB', (10, 10))
-        meas = ImageDraw.Draw(meas_img)
+        meas = ImageDraw.Draw(Image.new('RGB', (10, 10)))
 
         label = date_label if date_label is not None else _guess_date(text)
         head = title or brand
@@ -462,7 +772,6 @@ def build_slides_from_text(text: str, brand: str = BRAND, date_label: str = None
             head = head.replace(label, '').strip(' ·-()[]')
         head = head or title or brand
 
-        top_y = 112 + _headline_box_h(meas, head, label) + 34
         stats = _extract_stats(sections)
         if stats:
             drop = {(s['si'], s['li']) for s in stats}
@@ -472,10 +781,11 @@ def build_slides_from_text(text: str, brand: str = BRAND, date_label: str = None
                 if lines:
                     kept.append({'title': sec.get('title') or '', 'lines': lines})
             sections = kept
-            top_y += 118 + 16
-        cap = BODY_TOP_LIMIT - top_y
-        pages = _paginate(_make_blocks(meas, sections), cap)
-        pages = [p for p in pages if p][:max_slides]
+
+        layout = _layout(meas, head, label, stats)
+        cap = BODY_BOTTOM - layout['body_top']
+        blocks = [_build_section(meas, sec) for sec in sections]
+        pages = [p for p in _paginate(blocks, cap) if p][:max_slides]
         if not pages:
             return []
 
@@ -483,9 +793,10 @@ def build_slides_from_text(text: str, brand: str = BRAND, date_label: str = None
         slides = []
         sec_no = 1
         for i, page in enumerate(pages):
-            slides.append(_render_page(page, i + 1, total, brand, label, head,
-                                       footer, sec_no, top_y, stats))
-            sec_no += len([b for b in page if b.get('title') and not b['title'].endswith('(계속)')])
+            slides.append(_render_page(layout, page, i + 1, total, brand, label,
+                                       footer, sec_no, stats))
+            sec_no += len([b for b in page
+                           if b.get('title') and not b['title'].endswith('(계속)')])
         return slides
     except Exception as e:
         print(f'DEBUG: 카드뉴스 렌더 실패: {e}')
