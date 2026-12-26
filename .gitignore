@@ -4,3 +4,17 @@ streamlit_app/.streamlit/secrets.toml
 secrets.toml
 __pycache__/
 *.pyc
+
+# 비밀/자격증명 파일 (커밋 금지)
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.keystore
+.netrc
+.npmrc
+.pypirc
+.ssh/
+.aws/
