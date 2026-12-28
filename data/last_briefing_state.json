@@ -1,6 +1,6 @@
 {
-  "last_elite_post_id": "elite_instructor/11542",
-  "last_spin_post_id": "trading_spin/82913",
+  "last_elite_post_id": "elite_instructor/11544",
+  "last_spin_post_id": "trading_spin/82917",
   "last_saja_post_id": "SAJAnote/13885",
   "last_morning_date": "20261211",
   "sent_jumping_codes": [],
@@ -43,14 +43,15 @@
   "last_desk_1733_date": "20261225",
   "sent_stop_loss_date": "20261228",
   "sent_stop_loss_codes": [
-    "000660",
-    "079550",
-    "005930",
     "010120",
     "010170",
     "009150",
+    "079550",
+    "417200",
+    "035420",
+    "005930",
     "217590",
-    "417200"
+    "000660"
   ],
   "last_desk_1820_date": "20261225",
   "last_desk_2030_date": "20261225",
