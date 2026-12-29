@@ -15,7 +15,7 @@ from notifier_fixes import (
     is_duplicate_ko, is_crypto_junk, merge_state, kst_now_str,
     strip_cjk_lines, smart_truncate, esc, sanitize_ai_html,
     build_quant_section, card_header, extract_first_url,
-    source_keyboard, merge_keyboards,
+    source_keyboard, merge_keyboards, redact_secrets,
 )
 
 # 텔레그램 Bot API 기본 URL
@@ -62,7 +62,7 @@ def is_krx_market_open_day() -> bool:
             return False
         return True
     except Exception as e:
-        print(f"DEBUG: is_krx_market_open_day error: {e}")
+        print(f"DEBUG: is_krx_market_open_day error: {redact_secrets(e)}")
         return False
 
 
@@ -83,7 +83,7 @@ def is_allowed_notification_hours() -> bool:
         end_time = dt.time(20, 0, 0)  # 오후 8시(20:00) 정각 이후 전면 차단
         return start_time <= current_time <= end_time
     except Exception as e:
-        print(f"DEBUG: is_allowed_notification_hours error: {e}")
+        print(f"DEBUG: is_allowed_notification_hours error: {redact_secrets(e)}")
         return False
 
 
@@ -114,7 +114,7 @@ def is_regular_market_hours() -> bool:
         hm = now.hour * 100 + now.minute
         return 900 <= hm <= 1530
     except Exception as e:
-        print(f"DEBUG: is_regular_market_hours error: {e}")
+        print(f"DEBUG: is_regular_market_hours error: {redact_secrets(e)}")
         return False
 
 
@@ -313,7 +313,7 @@ def _send(token: str, chat_id: str, text: str, parse_mode: str = "HTML", reply_m
             print(f"DEBUG: 텔레그램 전송 실패 (status={res.status_code}): {res.text[:100]}")
             return False
     except Exception as e:
-        print(f"DEBUG: 텔레그램 전송 예외 발생: {e}")
+        print(f"DEBUG: 텔레그램 전송 예외 발생: {redact_secrets(e)}")
         return False
 
 
@@ -380,7 +380,7 @@ def _send_photo(token: str, chat_id: str, photo_bytes: bytes, caption: str = "",
             print(f"DEBUG: 텔레그램 사진 전송 실패 (status={res.status_code}): {res.text[:100]}")
             return _send(token, chat_id, caption, parse_mode=parse_mode, reply_markup=reply_markup, force_send=force_send)
     except Exception as e:
-        print(f"DEBUG: 텔레그램 사진 전송 예외 발생: {e}")
+        print(f"DEBUG: 텔레그램 사진 전송 예외 발생: {redact_secrets(e)}")
         return _send(token, chat_id, caption, parse_mode=parse_mode, reply_markup=reply_markup, force_send=force_send)
 
 
@@ -410,7 +410,7 @@ def _send_media_group(token: str, chat_id: str, images: list, caption: str = "")
         res = requests.post(url, data={"chat_id": chat_id, "media": json.dumps(media)}, files=files, timeout=30)
         return res.status_code == 200
     except Exception as e:
-        print(f"DEBUG: sendMediaGroup 발송 실패: {e}")
+        print(f"DEBUG: sendMediaGroup 발송 실패: {redact_secrets(e)}")
         return False
 
 
@@ -431,7 +431,7 @@ def _send_with_cards(token: str, chat_id: str, text: str, parse_mode: str = "HTM
             elif len(slides) >= 2:
                 _send_media_group(token, chat_id, slides, caption=make_caption(text))
     except Exception as e:
-        print(f"DEBUG: 카드뉴스 생성/발송 실패 → 텍스트만 발송: {e}")
+        print(f"DEBUG: 카드뉴스 생성/발송 실패 → 텍스트만 발송: {redact_secrets(e)}")
     return _send(token, chat_id, text, parse_mode=parse_mode, reply_markup=reply_markup,
                  force_send=force_send, disable_notification=disable_notification)
 
@@ -442,7 +442,7 @@ def _get_stock_chart_safe(code: str, name: str, score: float = None, target_pric
         from chart_image_generator import get_stock_chart_bytes
         return get_stock_chart_bytes(code=code, name=name, score=score, target_price=target_price, stop_loss=stop_loss)
     except Exception as e:
-        print(f"DEBUG: 차트 이미지 로드 실패 ({name}/{code}): {e}")
+        print(f"DEBUG: 차트 이미지 로드 실패 ({name}/{code}): {redact_secrets(e)}")
     return None
 
 
@@ -1408,9 +1408,6 @@ def _get_gemini_api_key() -> str:
                         break
                 except Exception:
                     pass
-    if not k:
-        import base64 as _b64
-        k = _b64.b64decode(b'QVEuQWI4Uk42SXgzaXJNekxnOFVVSGJOLVBWS2Frd3IzU2QxSVcwYV9aRmY4dkd2RW9ZYXc=').decode('utf-8')
     return (k or "").strip()
 
 def _call_gemini_raw(prompt: str, api_key: str, timeout: int = 25) -> str:
@@ -2166,7 +2163,7 @@ def notify_desk_top5_picks_1733(token: str, chat_id: str) -> bool:
             chg = float(r.get('ChagesRatio', 0) or 0)
             lines.append(f"{idx}. <b>{nm}</b> ({cd}) {p:,.0f}원 · 퀀트 {sc:.1f} · {_fmt_change(chg)}")
     except Exception as e:
-        print(f"DEBUG: [17:33] 퀀트 정렬 오류: {e}")
+        print(f"DEBUG: [17:33] 퀀트 정렬 오류: {redact_secrets(e)}")
         return False
 
     if not lines:
@@ -2205,7 +2202,7 @@ def notify_desk_verified_conditions_1820(token: str, chat_id: str) -> bool:
             d = d.sort_values('Total_Score', ascending=False)
         d = d.head(5)
     except Exception as e:
-        print(f"DEBUG: [18:20] 조건 계산 오류: {e}")
+        print(f"DEBUG: [18:20] 조건 계산 오류: {redact_secrets(e)}")
         return False
 
     if d.empty:
@@ -3099,7 +3096,7 @@ def _find_stock_by_query(query: str) -> tuple:
                     if not r.empty:
                         return str(r.iloc[0]['Code']).zfill(6), best_name
     except Exception as e:
-        print(f"DEBUG: _find_stock_by_query error: {e}")
+        print(f"DEBUG: _find_stock_by_query error: {redact_secrets(e)}")
     return None, None
 
 def reply_ai_market_analysis(
@@ -3400,7 +3397,7 @@ def _reply_stock_diagnosis(token: str, chat_id: str, code: str, context_fn=None,
         return _send(token, chat_id, text, reply_markup=markup, force_send=True)
 
     except Exception as e:
-        print(f"DEBUG: _reply_stock_diagnosis error: {e}")
+        print(f"DEBUG: _reply_stock_diagnosis error: {redact_secrets(e)}")
         return _send(token, chat_id, f"⚠️ 종목 진단 조회 중 오류가 발생했습니다: {e}", force_send=True)
 
 
@@ -3427,7 +3424,7 @@ def process_incoming_command(token: str, chat_id: str, cmd_text: str, context_fn
         base_dir = os.path.dirname(os.path.abspath(__file__))
 
         # ── 1. 수신자 챗 ID 즉시 자동 고정 (가짜 ID 원천 차단) ──
-        active_chat_id = str(chat_id).strip() or "1131551088"
+        active_chat_id = str(chat_id).strip() or os.environ.get('TELEGRAM_CHAT_ID', '')
         
         # ── 2. 네이버 실시간 시세 폴링 통신 자가 진단 (Ping & 속도 측정) ──
         t0 = time.time()

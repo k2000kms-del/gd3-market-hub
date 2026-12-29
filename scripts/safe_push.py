@@ -201,9 +201,20 @@ def main(argv=None) -> int:
         try:
             repo_info = _request("GET", f"https://api.github.com/repos/{args.repo}", token)
             perms = repo_info.get("permissions") or {}
+            # 실제 쓰기 권한 확인: 빈 blob 생성 프로브 (실패하면 토큰 스코프 부족)
+            write_ok = False
+            try:
+                probe = _request("POST", f"https://api.github.com/repos/{args.repo}/git/blobs",
+                                 token, {"content": "", "encoding": "base64"})
+                write_ok = bool(probe.get("sha"))
+            except Exception as e:  # noqa: BLE001
+                print(f"쓰기 프로브 실패: {_redact(str(e), token)}")
             print(f"저장소 접근 OK: {args.repo} | push 권한={bool(perms.get('push'))} "
-                  f"| private={bool(repo_info.get('private'))}")
-            return 0 if perms.get("push") else 1
+                  f"| 쓰기 가능={write_ok} | private={bool(repo_info.get('private'))}")
+            if not write_ok:
+                print("→ 토큰에 쓰기 스코프가 없습니다. classic 토큰은 'repo' 스코프, "
+                      "fine-grained 토큰은 Contents: Read and write 권한이 필요합니다.")
+            return 0 if (perms.get("push") and write_ok) else 1
         except Exception as e:  # noqa: BLE001
             print(f"확인 실패: {_redact(str(e), token)}")
             return 1

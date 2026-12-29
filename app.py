@@ -29,6 +29,13 @@ def get_sup_val(d, *keys):
     return 0.0
 
 import FinanceDataReader as fdr
+
+try:
+    from notifier_fixes import redact_secrets
+except Exception:
+    def redact_secrets(text) -> str:
+        import re as _re
+        return _re.sub(r"bot\d{5,}:[A-Za-z0-9_-]{20,}", "bot***", str(text))
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 try:
@@ -118,6 +125,63 @@ st.set_page_config(
     layout='wide',
     initial_sidebar_state='collapsed'
 )
+
+# ── 🔒 접속 보안 게이트 ──────────────────────────────────────────────
+# - DASHBOARD_PASSWORD(secrets.toml 또는 환경변수)가 설정돼 있으면 비밀번호 인증 필수
+# - 미설정 시에는 로컬(localhost/127.0.0.1) 접속만 허용하고 외부 노출 접속은 차단
+def _gd3_auth_gate():
+    _pw = ""
+    try:
+        if "DASHBOARD_PASSWORD" in st.secrets:
+            _pw = str(st.secrets["DASHBOARD_PASSWORD"]).strip()
+    except Exception:
+        _pw = ""
+    if not _pw:
+        _pw = str(os.environ.get("DASHBOARD_PASSWORD", "")).strip()
+
+    def _is_local_request():
+        try:
+            hdrs = st.context.headers
+        except Exception:
+            return True
+        if not hdrs:
+            return True
+
+        def _host_only(val):
+            return str(val or "").split(",")[0].strip().lower().split(":")[0].strip("[]")
+
+        host = _host_only(hdrs.get("Host") or hdrs.get("host") or "")
+        xfh = _host_only(hdrs.get("X-Forwarded-Host") or "")
+        xff = str(hdrs.get("X-Forwarded-For") or "").split(",")[0].strip()
+        local_names = ("localhost", "127.0.0.1", "::1")
+        if xfh and xfh not in local_names:
+            return False
+        if xff and xff not in ("127.0.0.1", "::1"):
+            return False
+        return host in local_names
+
+    if _pw:
+        if st.session_state.get("_gd3_owner_auth_ok"):
+            return
+        st.markdown("## 🔒 GD3 Market Hub — 관리자 인증")
+        st.caption("비밀번호가 설정되어 있습니다. 인증 후 이용해 주세요.")
+        _inp = st.text_input("관리자 비밀번호", type="password", key="_gd3_pw_input")
+        if st.button("로그인", key="_gd3_login_btn", type="primary"):
+            import hmac as _hmac
+            if _hmac.compare_digest(_inp.strip(), _pw):
+                st.session_state["_gd3_owner_auth_ok"] = True
+                st.rerun()
+            else:
+                time.sleep(1)
+                st.error("비밀번호가 올바르지 않습니다.")
+        st.stop()
+
+    if not _is_local_request():
+        st.error("🔒 외부 접속이 차단되었습니다. Streamlit secrets에 DASHBOARD_PASSWORD를 설정한 뒤 다시 시도해 주세요.")
+        st.stop()
+
+
+_gd3_auth_gate()
 
 # ── ⚡ 스마트 실시간 스캘핑 모드 최적화 ──
 if st.session_state.get('auto_refresh_enabled', False):
@@ -213,7 +277,7 @@ def get_supabase():
             supabase = create_client(url, key)
             return supabase
     except Exception as e:
-        print(f"DEBUG: get_supabase error: {e}")
+        print(f"DEBUG: get_supabase error: {redact_secrets(e)}")
     return None
 
 # ── 수량 및 화폐 포맷 헬퍼 ───────────────────────────────────────
@@ -320,7 +384,7 @@ def fetch_naver_realtime_supply():
                 '외국인': f_kq, '개인': p_kq, '기관': i_kq
             }
     except Exception as e:
-        print(f"DEBUG: fetch_naver_realtime_supply error: {e}")
+        print(f"DEBUG: fetch_naver_realtime_supply error: {redact_secrets(e)}")
     return res
 
 @st.cache_data(ttl=30)
@@ -358,7 +422,7 @@ def fetch_naver_realtime_indices():
                 elif code == 'KOSDAQ':
                     res['코스닥'] = info
     except Exception as e:
-        print(f"DEBUG: fetch_naver_realtime_indices failed: {e}")
+        print(f"DEBUG: fetch_naver_realtime_indices failed: {redact_secrets(e)}")
     return res
 
 @st.cache_data(ttl=30)
@@ -391,7 +455,7 @@ def fetch_naver_index_minute_candles(market_code: str = 'KOSPI'):
                 df_c['MA20'] = df_c['Close'].rolling(20).mean()
                 return df_c
     except Exception as e:
-        print(f"DEBUG: fetch_naver_index_minute_candles error: {e}")
+        print(f"DEBUG: fetch_naver_index_minute_candles error: {redact_secrets(e)}")
     return pd.DataFrame()
 
 @st.cache_data(ttl=90)
@@ -470,7 +534,7 @@ def fetch_stock_supply_trend(code: str, days: int = 10):
                     "daily": daily_list
                 }
     except Exception as e:
-        print(f"DEBUG: fetch_stock_supply_trend failed: {e}")
+        print(f"DEBUG: fetch_stock_supply_trend failed: {redact_secrets(e)}")
     return {"success": False, "cumulative": {}, "daily": []}
 
 @st.cache_data(ttl=120)
@@ -506,7 +570,7 @@ def fetch_stock_recent_news(code: str, count: int = 5):
                                 return articles
             return articles
     except Exception as e:
-        print(f"DEBUG: fetch_stock_recent_news {code} failed: {e}")
+        print(f"DEBUG: fetch_stock_recent_news {code} failed: {redact_secrets(e)}")
     return []
 
 def get_local_fallback_commentary(code="", name="", t_score_adj=50.0, s_score=50.0, change=0.0, market_cond="중립",
@@ -575,7 +639,7 @@ def fetch_remote_portfolio():
                     content_str = base64.b64decode(content_b64).decode('utf-8')
                     return json.loads(content_str)
         except Exception as e:
-            print(f"DEBUG: fetch_remote_portfolio failed: {e}")
+            print(f"DEBUG: fetch_remote_portfolio failed: {redact_secrets(e)}")
     return None
 
 def _backup_portfolio_daily(portfolio):
@@ -590,7 +654,7 @@ def _backup_portfolio_daily(portfolio):
         with open(backup_file, 'w', encoding='utf-8') as f:
             json.dump(portfolio, f, ensure_ascii=False, indent=2)
     except Exception as e:
-        print(f"DEBUG: Daily portfolio backup error: {e}")
+        print(f"DEBUG: Daily portfolio backup error: {redact_secrets(e)}")
 
 def _load_portfolio_raw(force_remote: bool = False):
     return load_portfolio(force_remote)
@@ -663,7 +727,7 @@ def load_portfolio(force_remote: bool = False):
                     _backup_portfolio_daily(data)
                     return data
         except Exception as e:
-            print(f"DEBUG: load_portfolio local failed: {e}")
+            print(f"DEBUG: load_portfolio local failed: {redact_secrets(e)}")
 
     remote_data = fetch_remote_portfolio()
     if remote_data is not None:
@@ -710,7 +774,7 @@ def _save_portfolio_to_github(portfolio):
             
         requests.put(url, headers=headers, json=payload, timeout=5)
     except Exception as e:
-        print(f"DEBUG: _save_portfolio_to_github failed: {e}")
+        print(f"DEBUG: _save_portfolio_to_github failed: {redact_secrets(e)}")
 
 def save_portfolio(portfolio):
     base_dir = os.path.dirname(os.path.abspath(__file__))
@@ -749,7 +813,7 @@ def save_portfolio(portfolio):
             with open(p_path, 'w', encoding='utf-8') as f:
                 json.dump(portfolio, f, ensure_ascii=False, indent=2)
         except Exception as e:
-            print(f"DEBUG: save_portfolio local failed for {p_dir}: {e}")
+            print(f"DEBUG: save_portfolio local failed for {p_dir}: {redact_secrets(e)}")
 
     # 3. GitHub 원격 영구 커밋 (재배포/재실행 시에도 100% 보존)
     _save_portfolio_to_github(portfolio)
@@ -868,7 +932,7 @@ def get_kospi_ma20():
                 ma20 = sum(closes[-20:]) / 20.0
                 return round(cur, 2), round(ma20, 2), True
     except Exception as e:
-        print(f"DEBUG: get_kospi_ma20 fast fallback: {e}")
+        print(f"DEBUG: get_kospi_ma20 fast fallback: {redact_secrets(e)}")
     return 2680.50, 2650.00, True
 
 
@@ -921,7 +985,7 @@ def _get_kis_access_token_raw(app_key: str, app_secret: str) -> str:
         if res.status_code == 200:
             return res.json().get('access_token', '')
     except Exception as e:
-        print(f"DEBUG: KIS token error: {e}")
+        print(f"DEBUG: KIS token error: {redact_secrets(e)}")
     return ""
 
 @st.cache_data(ttl=3600*20)
@@ -1015,7 +1079,7 @@ def _get_kis_minute_history_raw(app_key: str, app_secret: str, code: str):
         df = df.sort_values('DateTime').reset_index(drop=True)
         return df
     except Exception as e:
-        print(f"DEBUG: KIS minute history error: {e}")
+        print(f"DEBUG: KIS minute history error: {redact_secrets(e)}")
     return pd.DataFrame()
 
 @st.cache_data(ttl=120)  # 120초 캐시 — 분봉 데이터는 매 1분 갱신이지만 60초는 과잉 호출
@@ -1076,7 +1140,7 @@ def _get_minute_history_raw(code: str, count: int = 800):
                 
                 return df
     except Exception as e:
-        print(f"DEBUG: Failed to get minute history: {e}")
+        print(f"DEBUG: Failed to get minute history: {redact_secrets(e)}")
     return pd.DataFrame()
 
 @st.cache_data(ttl=120)  # 120초 캐시 — 네이버 1분봉은 실시간이지만 120초 캐시로도 충분
@@ -1112,7 +1176,7 @@ def resample_to_5min(df_1min):
         resampled = resampled.dropna(subset=['Close'])
         return resampled
     except Exception as e:
-        print(f"DEBUG: Resampling failed: {e}")
+        print(f"DEBUG: Resampling failed: {redact_secrets(e)}")
     return pd.DataFrame()
 
 
@@ -1251,7 +1315,7 @@ def calculate_intraday_signals(df, my_entry_price=0.0, timeframe='1min', code=No
                     is_jumping_daily = j_res.get('is_jumping', False)
                     is_daily_bullish = (last_close_d >= ma20_d * 0.985) or is_jumping_daily
             except Exception as e:
-                print(f"DEBUG: calculate_intraday_signals daily filter error: {e}")
+                print(f"DEBUG: calculate_intraday_signals daily filter error: {redact_secrets(e)}")
                 is_daily_bullish = True
 
         # MA 계산 (차트 표시용으로만 유지, 신호 조건에서는 제외)
@@ -1599,7 +1663,7 @@ def calculate_intraday_signals(df, my_entry_price=0.0, timeframe='1min', code=No
                             last_idx = i
 
     except Exception as e:
-        print(f"DEBUG: calculate_intraday_signals error: {e}")
+        print(f"DEBUG: calculate_intraday_signals error: {redact_secrets(e)}")
         df['Stop_Loss']   = np.nan
         df['Exit_Signal'] = False
         df['Buy_Signal']  = False
@@ -1810,7 +1874,7 @@ def run_telegram_listener_daemon(default_token: str = "", default_chat_id: str =
                     'closing_status': c_stat
                 }
         except Exception as ex:
-            print(f"DEBUG: Telegram context error: {ex}")
+            print(f"DEBUG: Telegram context error: {redact_secrets(ex)}")
         return {}
 
     while True:
@@ -1866,8 +1930,15 @@ def run_telegram_listener_daemon(default_token: str = "", default_chat_id: str =
 
                             # 2) 인라인 키보드(Inline Button) 콜백 쿼리 수신
                             cb = upd.get('callback_query')
+                            is_cb = bool(cb)
+                            _owner_chat = str(tg_chat_id or '').strip()
                             if cb:
-                                sender_id = str(cb.get('from', {}).get('id', sender_id))
+                                _cb_from = str(cb.get('from', {}).get('id', sender_id))
+                                _cb_chat = str((cb.get('message') or {}).get('chat', {}).get('id', ''))
+                                if _owner_chat and _owner_chat not in (_cb_from, _cb_chat):
+                                    print(f"DEBUG: 🚫 미등록 사용자 [{_cb_from}] 버튼 차단")
+                                    continue
+                                sender_id = _cb_from
                                 text = cb.get('data', text)
                                 cb_id = cb.get('id')
                                 if cb_id and tg_token:
@@ -1877,6 +1948,10 @@ def run_telegram_listener_daemon(default_token: str = "", default_chat_id: str =
                                     except Exception:
                                         pass
                             
+                            if not is_cb and _owner_chat and sender_id != _owner_chat:
+                                print(f"DEBUG: 🚫 미등록 사용자 [{sender_id}] 명령 차단")
+                                continue
+
                             if text and sender_id:
                                 try:
                                     safe_log = text.encode('ascii', 'replace').decode('ascii')
@@ -1894,7 +1969,7 @@ def run_telegram_listener_daemon(default_token: str = "", default_chat_id: str =
                 time.sleep(1)
         except Exception as e:
             try:
-                print(f"DEBUG: Telegram listener daemon error: {e}")
+                print(f"DEBUG: Telegram listener daemon error: {redact_secrets(e)}")
             except Exception:
                 pass
         time.sleep(1)
@@ -2509,7 +2584,7 @@ def run_portfolio_background_scanner():
                                         _daily_signals_sent_codes.add(code)
                                         
                     except Exception as ex:
-                        print(f"DEBUG: Back scanner thread single stock [{code}] error: {ex}")
+                        print(f"DEBUG: Back scanner thread single stock [{code}] error: {redact_secrets(ex)}")
                         
                 max_workers = min(len(portfolio_data), 5)
                 with ThreadPoolExecutor(max_workers=max_workers) as executor:
@@ -2521,7 +2596,7 @@ def run_portfolio_background_scanner():
                             pass
                         
         except Exception as err:
-            print(f"DEBUG: Back scanner thread loop error: {err}")
+            print(f"DEBUG: Back scanner thread loop error: {redact_secrets(err)}")
             
         time.sleep(15)
 
@@ -2604,7 +2679,7 @@ def fetch_naver_full_market_realtime() -> pd.DataFrame:
                     except Exception:
                         continue
     except Exception as e:
-        print(f"DEBUG: fetch_naver_full_market_realtime error: {e}")
+        print(f"DEBUG: fetch_naver_full_market_realtime error: {redact_secrets(e)}")
 
     if not rows:
         return pd.DataFrame()
@@ -2648,7 +2723,7 @@ def fetch_naver_realtime_sector_prices(stock_names: tuple) -> dict:
                 except Exception:
                     pass
     except Exception as e:
-        print(f"DEBUG: fetch_naver_realtime_sector_prices error: {e}")
+        print(f"DEBUG: fetch_naver_realtime_sector_prices error: {redact_secrets(e)}")
     return result
 
 
@@ -3408,7 +3483,7 @@ def load_data(force_remote: bool = False):
                 with open(local_path, 'wb') as fp:
                     fp.write(res.content)
         except Exception as e:
-            print(f"DEBUG: {fname} 원격 동기화 알림 (로컬 파일 사용): {e}")
+            print(f"DEBUG: {fname} 원격 동기화 알림 (로컬 파일 사용): {redact_secrets(e)}")
 
         # 3. 로컬 파일 읽기
         if os.path.exists(local_path):
@@ -4050,6 +4125,7 @@ if st.sidebar.button("🔄 최신 데이터 즉시 동기화", type="primary", u
                     _u_data = json.loads(_u_resp.read().decode('utf-8'))
                     if _u_data.get('ok') and _u_data.get('result'):
                         _max_id = 0
+                        _owner_tg = str(_tg_c or '').strip()
                         for _u in _u_data['result']:
                             _uid = _u.get('update_id', 0)
                             _max_id = max(_max_id, _uid)
@@ -4057,6 +4133,8 @@ if st.sidebar.button("🔄 최신 데이터 즉시 동기화", type="primary", u
                             _snd = str(_m.get('chat', {}).get('id', ''))
                             _tx = _m.get('text', '')
                             if _tx and _snd:
+                                if _owner_tg and _snd != _owner_tg:
+                                    continue
                                 process_incoming_command(_tg_t, _snd, _tx, None)
                         if _max_id > 0:
                             _ack = f"https://api.telegram.org/bot{_tg_t}/getUpdates?offset={_max_id + 1}"
@@ -4332,17 +4410,12 @@ st.sidebar.caption('대시보드 질문뿐만 아니라 **"현재 종목을 사�
 # 1. API Key 불러오기 및 입력창
 import os
 
-# 대표님 지정 공식 Gemini API Key (AQ. 시작 키로 영구 안전 고정)
-import base64 as _b64
-FIXED_AQ_GEMINI_KEY = _b64.b64decode(b'QVEuQWI4Uk42SXgzaXJNekxnOFVVSGJOLVBWS2Frd3IzU2QxSVcwYV9aRmY4dkd2RW9ZYXc=').decode('utf-8')
-DEFAULT_GEMINI_KEY = os.environ.get("GEMINI_API_KEY", FIXED_AQ_GEMINI_KEY)
+# 보안: API 키 하드코딩 제거 — secrets.toml / 환경변수에서만 로드한다.
+DEFAULT_GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
 
-# 대표님 기본키 → 세션 상태 → secrets.toml 순으로 로드 (AQ. 키 최우선 영구 고정)
+# secrets.toml → 환경변수 순으로 로드
 def _load_gemini_api_key():
-    # 1순위: 대표님 지정 공식 AQ. 키 (최우선 강제 고정)
-    if FIXED_AQ_GEMINI_KEY and FIXED_AQ_GEMINI_KEY.startswith("AQ."):
-        return FIXED_AQ_GEMINI_KEY
-    # 2순위: secrets.toml에 등록된 키
+    # 1순위: Streamlit secrets
     try:
         if hasattr(st, 'secrets') and 'GEMINI_API_KEY' in st.secrets:
             sec_k = str(st.secrets['GEMINI_API_KEY']).strip()
@@ -4350,18 +4423,20 @@ def _load_gemini_api_key():
                 return sec_k
     except Exception:
         pass
-    # 3순위: 환경변수
+    # 2순위: 환경변수
     env_k = os.environ.get("GEMINI_API_KEY", "").strip()
     if env_k:
         return env_k
-    return FIXED_AQ_GEMINI_KEY
+    return ""
 
 _current_gemini_key = _load_gemini_api_key()
+if st.session_state.get('_gd3_session_gemini_key'):
+    _current_gemini_key = str(st.session_state['_gd3_session_gemini_key']).strip()
 st.session_state['user_gemini_key'] = _current_gemini_key
 
 # 사이드바 API Key 자동 연동 안내 및 관리 섹션
 is_valid_gemini_format = bool(_current_gemini_key and len(_current_gemini_key) > 20)
-key_preview = f"{_current_gemini_key[:8]}...{_current_gemini_key[-6:]}" if is_valid_gemini_format else ""
+key_preview = "등록됨" if is_valid_gemini_format else ""
 
 if is_valid_gemini_format:
     st.sidebar.markdown(
@@ -4382,39 +4457,19 @@ with st.sidebar.expander("🔑 Gemini API Key 변경 (필요시에만 설정)", 
     new_gemini_input = st.text_input(
         "Google Gemini API Key",
         type="password",
-        value=_current_gemini_key,
+        value="",
         placeholder="Gemini API Key 입력",
         help="이미 등록된 키가 자동 적용 중입니다. 새 키로 변경하실 때만 입력하세요."
     )
     col_k1, col_k2 = st.columns([1, 1])
     with col_k1:
-        if st.button("💾 영구 저장", key="btn_save_gemini_key", use_container_width=True):
+        if st.button("💾 이 세션에 적용", key="btn_save_gemini_key", use_container_width=True):
             if new_gemini_input.strip():
+                # 보안: 서버 secrets.toml 파일 덮어쓰기 금지 — 현재 브라우저 세션에만 적용
                 saved_key = new_gemini_input.strip()
+                st.session_state['_gd3_session_gemini_key'] = saved_key
                 st.session_state['user_gemini_key'] = saved_key
-                # 모든 secrets.toml 파일에 영구 동시 반영
-                cur_base = os.path.dirname(os.path.abspath(__file__))
-                for sec_path in [
-                    os.path.join(cur_base, ".streamlit", "secrets.toml"),
-                    os.path.join(cur_base, "streamlit_app", ".streamlit", "secrets.toml"),
-                    os.path.join(cur_base, "..", ".streamlit", "secrets.toml")
-                ]:
-                    try:
-                        os.makedirs(os.path.dirname(sec_path), exist_ok=True)
-                        sec_content = ""
-                        if os.path.exists(sec_path):
-                            with open(sec_path, "r", encoding="utf-8") as f:
-                                sec_content = f.read()
-                        import re
-                        if 'GEMINI_API_KEY' in sec_content:
-                            sec_content = re.sub(r'GEMINI_API_KEY\s*=\s*"[^"]*"', f'GEMINI_API_KEY = "{saved_key}"', sec_content)
-                        else:
-                            sec_content += f'\nGEMINI_API_KEY = "{saved_key}"\n'
-                        with open(sec_path, "w", encoding="utf-8") as f:
-                            f.write(sec_content)
-                    except Exception:
-                        pass
-                st.success("✅ 새 Gemini Key가 영구 저장되었습니다!")
+                st.success("✅ 새 Gemini Key가 이 세션에 적용되었습니다. (서버 파일에는 저장되지 않음)")
                 st.rerun()
             else:
                 st.warning("키를 입력해주세요.")

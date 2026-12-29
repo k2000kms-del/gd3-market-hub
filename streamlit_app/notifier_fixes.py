@@ -26,6 +26,14 @@ from datetime import datetime, timezone, timedelta
 
 _KST = timezone(timedelta(hours=9))
 
+
+def redact_secrets(text) -> str:
+    """로그/예외 메시지에 섞일 수 있는 봇 토큰/자격증명 패턴을 가린다."""
+    s = str(text)
+    s = re.sub(r"bot\d{5,}:[A-Za-z0-9_-]{20,}", "bot***", s)
+    s = re.sub(r"(?:ghp_|github_pat_|AIza|sk-)[A-Za-z0-9_\-]{16,}", "***", s)
+    return s
+
 # ───────────────────────── 시각 ─────────────────────────
 def kst_now_str(fmt: str = '%m/%d %H:%M') -> str:
     """서버가 UTC(Streamlit Cloud)여도 KST로 표시"""
@@ -220,7 +228,7 @@ def save_state(path: str, data: dict) -> bool:
         os.replace(tmp, path)                                      # 원자적 교체
         return True
     except Exception as e:
-        print(f"DEBUG: save_state 실패: {e}")
+        print(f"DEBUG: save_state 실패: {redact_secrets(e)}")
         return False
 
 def merge_state(path: str, updates: dict) -> bool:

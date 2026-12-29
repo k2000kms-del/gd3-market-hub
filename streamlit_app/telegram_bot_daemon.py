@@ -8,6 +8,13 @@ Streamlit 실행 여부와 무관하게 24시간 백그라운드에서
 """
 
 import os
+
+try:
+    from notifier_fixes import redact_secrets
+except Exception:
+    def redact_secrets(text) -> str:
+        import re as _re
+        return _re.sub(r"bot\d{5,}:[A-Za-z0-9_-]{20,}", "bot***", str(text))
 import sys
 import time
 import json
@@ -818,16 +825,17 @@ def standalone_context_fn(query_type: str, code: str = None, **kwargs):
             }
 
     except Exception as ex:
-        print(f'DEBUG: Standalone context error: {ex}')
+        print(f'DEBUG: Standalone context error: {redact_secrets(ex)}')
     return {}
 
 def run_standalone_bot():
     token, default_chat = _load_secrets()
+    owner_chat_id = str(default_chat or '').strip()
     last_update_id = 0
 
     print('=' * 60)
     print('🚀 [GD 3.0] 텔레그램 양방향 스마트 비서 데몬 가동 시작')
-    print(f'🤖 Bot Token: {token[:10]}...{token[-5:]}')
+    print('🤖 Bot Token: 설정됨 (값 미출력)')
     print(f'👤 Master Chat ID: {default_chat}')
     print('💡 대표님의 버튼 입력 대기 중 (/포트, /추천, /시장, /도움말, 종목명 등)...')
     print('=' * 60)
@@ -869,6 +877,7 @@ def run_standalone_bot():
                         text = msg.get('text', '')
 
                         cb = upd.get('callback_query')
+                        is_cb = bool(cb)
                         if cb:
                             # ── [중요] 응답 대상 chat_id 결정:
                             # callback_query.message.chat.id = 버튼이 있는 채팅방 ID (그룹/개인 모두 대응)
@@ -876,6 +885,10 @@ def run_standalone_bot():
                             cb_msg = cb.get('message', {})
                             cb_chat_id = str(cb_msg.get('chat', {}).get('id', ''))
                             cb_from_id = str(cb.get('from', {}).get('id', ''))
+                            # 보안: 등록된 대표 채팅/사용자 ID만 버튼 명령 허용
+                            if owner_chat_id and owner_chat_id not in (cb_chat_id, cb_from_id):
+                                print(f'[{time.strftime("%H:%M:%S")}] 🚫 미등록 사용자 [{cb_from_id or cb_chat_id}] 버튼 차단')
+                                continue
                             # 채팅방 ID 우선 사용 (없으면 개인 ID 폴백)
                             sender_id = cb_chat_id or cb_from_id or sender_id
                             text = cb.get('data', text)
@@ -911,6 +924,10 @@ def run_standalone_bot():
                                 pass
 
                         if text and sender_id:
+                            # 보안: 일반 메시지도 등록된 대표 채팅 ID만 허용
+                            if not is_cb and owner_chat_id and sender_id != owner_chat_id:
+                                print(f'[{time.strftime("%H:%M:%S")}] 🚫 미등록 사용자 [{sender_id}] 명령 차단')
+                                continue
                             if not upd.get('callback_query'):  # 일반 메시지 로그 (콜백은 위에서 처리)
                                 try:
                                     safe_t = text.encode('ascii', 'replace').decode('ascii')
@@ -942,7 +959,7 @@ def run_standalone_bot():
                                 print(f'[{time.strftime("%H:%M:%S")}] ❌ process_incoming_command 오류: {cmd_err!r}')
         except Exception as e:
             try:
-                print(f'[{time.strftime("%H:%M:%S")}] ⚠️ 폴링 대기 중... ({e})')
+                print(f'[{time.strftime("%H:%M:%S")}] ⚠️ 폴링 대기 중... ({redact_secrets(e)})')
             except Exception:
                 pass
             time.sleep(2)

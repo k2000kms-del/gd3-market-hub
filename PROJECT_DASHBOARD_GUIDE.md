@@ -40,7 +40,7 @@
 ## 🛠️ 3. 실행 방법
 `powershell
 # 1. 대시보드 실행
-cd C:\Users\김실근\.gemini\antigravity\scratch\gd3_market_hub
+cd 프로젝트 루트 폴더
 uv run streamlit run app.py
 
 # 2. 텔레그램 봇 데몬 실행

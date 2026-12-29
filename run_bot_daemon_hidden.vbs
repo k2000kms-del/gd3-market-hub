@@ -1,2 +1,4 @@
-﻿Set WshShell = CreateObject("WScript.Shell")
-WshShell.Run """C:\Users\김실근\.gemini\antigravity\scratch\gd3_market_hub\.venv\Scripts\python.exe"" ""C:\Users\김실근\.gemini\antigravity\scratch\gd3_market_hub\telegram_bot_daemon.py""", 0, False
+﻿Set fso = CreateObject("Scripting.FileSystemObject")
+baseDir = fso.GetParentFolderName(WScript.ScriptFullName)
+Set WshShell = CreateObject("WScript.Shell")
+WshShell.Run """" & baseDir & "\.venv\Scripts\python.exe"" """ & baseDir & "\telegram_bot_daemon.py""", 0, False

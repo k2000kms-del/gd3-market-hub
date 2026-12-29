@@ -9,6 +9,13 @@ PC가 꺼져 있어도 GitHub Actions 클라우드 환경에서 매 10분마다 
 """
 
 import os
+
+try:
+    from notifier_fixes import redact_secrets
+except Exception:
+    def redact_secrets(text) -> str:
+        import re as _re
+        return _re.sub(r"bot\d{5,}:[A-Za-z0-9_-]{20,}", "bot***", str(text))
 import sys
 import json
 import pandas as pd
@@ -70,7 +77,7 @@ def _save_state():
         with open(state_file, 'w', encoding='utf-8') as f:
             json.dump(briefing_state, f, ensure_ascii=False, indent=2)
     except Exception as err:
-        print(f"DEBUG: 상태 파일 저장 실패: {err}")
+        print(f"DEBUG: 상태 파일 저장 실패: {redact_secrets(err)}")
 
 # 1-1. 🇺🇸 [07:00 KST] 미장 마감 리포트 & 데일리 보드 (06:45 ~ 08:00 KST 사이 당일 1회 보장)
 last_desk_0700 = briefing_state.get('last_desk_0700_date')
@@ -85,7 +92,7 @@ if is_0700_time or '--force-us-closing' in sys.argv:
                 briefing_state['last_desk_0700_date'] = today_str
                 _save_state()
         except Exception as e:
-            print(f"  ❌ 07:00 미장 마감 브리핑 오류: {e}")
+            print(f"  ❌ 07:00 미장 마감 브리핑 오류: {redact_secrets(e)}")
 
 # 2. ☀️ 아침 출근 모닝 브리핑 (목표 07:35~07:50, 지연되더라도 08:50 개장 전 당일 1회 보장)
 last_morning = briefing_state.get('last_morning_date')
@@ -198,7 +205,7 @@ if is_morning_time or '--force-morning' in sys.argv:
             else:
                 print(f"  ⚠️ 모닝 브리핑 발송 실패(res=False) — 다음 5분 크론에서 재시도 대기")
         except Exception as e:
-            print(f"  ❌ 장전 브리핑 오류: {e}")
+            print(f"  ❌ 장전 브리핑 오류: {redact_secrets(e)}")
 
 # 2-1. 🇰🇷 [09:32 KST] 국장 개장 확인 (깃허브 크론 지연 대비 넓은 허용 구간)
 last_desk_0932 = briefing_state.get('last_desk_0932_date')
@@ -213,7 +220,7 @@ if is_0932_time or '--force-kr-open' in sys.argv:
                 briefing_state['last_desk_0932_date'] = today_str
                 _save_state()
         except Exception as e:
-            print(f"  ❌ 09:32 국장 개장 브리핑 오류: {e}")
+            print(f"  ❌ 09:32 국장 개장 브리핑 오류: {redact_secrets(e)}")
 
 # 2-2. 🇰🇷 [10:20 KST] KR TOP 5 (수급·거래대금 상위)
 last_desk_1020 = briefing_state.get('last_desk_1020_date')
@@ -228,7 +235,7 @@ if is_1020_time or '--force-kr-top5' in sys.argv:
                 briefing_state['last_desk_1020_date'] = today_str
                 _save_state()
         except Exception as e:
-            print(f"  ❌ 10:20 KR TOP5 브리핑 오류: {e}")
+            print(f"  ❌ 10:20 KR TOP5 브리핑 오류: {redact_secrets(e)}")
 
 # 2-3. 🇰🇷 [12:00 KST] 국장 오후 점검
 last_desk_1200 = briefing_state.get('last_desk_1200_date')
@@ -243,7 +250,7 @@ if is_1200_time or '--force-kr-midday' in sys.argv:
                 briefing_state['last_desk_1200_date'] = today_str
                 _save_state()
         except Exception as e:
-            print(f"  ❌ 12:00 국장 오후 브리핑 오류: {e}")
+            print(f"  ❌ 12:00 국장 오후 브리핑 오류: {redact_secrets(e)}")
 
 # 3. 장마감 브리핑 (15:20 ~ 17:30 KST 사이 당일 최초 1회 발송, 야간 지연 실행 시 오발송 원천 차단)
 last_closing = briefing_state.get('last_closing_date')
@@ -422,7 +429,7 @@ if is_closing_time or '--force-closing' in sys.argv:
             else:
                 print(f"  ⚠️ 마감 브리핑 발송 실패 — 다음 크론에서 재시도 대기")
         except Exception as e:
-            print(f"  ❌ 장마감 브리핑 오류: {e}")
+            print(f"  ❌ 장마감 브리핑 오류: {redact_secrets(e)}")
     else:
         print(f"🌙 오늘({today_str}) 장마감 브리핑은 이미 발송 완료되었습니다.")
 elif now_weekday < 5 and now_hm > 1800 and last_closing != today_str:
@@ -444,7 +451,7 @@ if is_1733_time or '--force-top5' in sys.argv:
                 _save_state()
                 print(f"  💾 17:33 관심종목 브리핑 발송 완료 ({today_str})")
         except Exception as e:
-            print(f"  ❌ 17:33 브리핑 오류: {e}")
+            print(f"  ❌ 17:33 브리핑 오류: {redact_secrets(e)}")
 
 # 3-2. 📋 [18:20 KST] 검증된 조건 해당 종목 (자사주 취득, 임원 매수 공시)
 last_desk_1820 = briefing_state.get('last_desk_1820_date')
@@ -459,7 +466,7 @@ if is_1820_time or '--force-conditions' in sys.argv:
                 _save_state()
                 print(f"  💾 18:20 검증조건 브리핑 발송 완료 ({today_str})")
         except Exception as e:
-            print(f"  ❌ 18:20 브리핑 오류: {e}")
+            print(f"  ❌ 18:20 브리핑 오류: {redact_secrets(e)}")
 
 # 3-3. 🌙 [20:30 KST] 미장 개장 전 확인 5가지 (지수/환율/빅테크 프리마켓)
 last_desk_2030 = briefing_state.get('last_desk_2030_date')
@@ -474,7 +481,7 @@ if is_2030_time or '--force-us-premarket' in sys.argv:
                 _save_state()
                 print(f"  💾 20:30 미장 개장전 브리핑 발송 완료 ({today_str})")
         except Exception as e:
-            print(f"  ❌ 20:30 브리핑 오류: {e}")
+            print(f"  ❌ 20:30 브리핑 오류: {redact_secrets(e)}")
 
 # 3-4. 📊 [토요일 18:00 KST] THE DESK 주간 결산 5장 카드뉴스 슬라이드 앨범
 last_desk_sat = briefing_state.get('last_desk_sat_date')
@@ -489,7 +496,7 @@ if is_sat_time or '--force-weekly' in sys.argv:
                 _save_state()
                 print(f"  💾 토요일 주간 결산 카드뉴스 발송 완료 ({today_str})")
         except Exception as e:
-            print(f"  ❌ 토요일 주간 브리핑 오류: {e}")
+            print(f"  ❌ 토요일 주간 브리핑 오류: {redact_secrets(e)}")
 
 # ── 브리핑 전용 모드(--briefing-only) 시 조기 종료 ──
 if '--briefing-only' in sys.argv:
@@ -592,7 +599,7 @@ if now_weekday < 5 and 900 <= now_hm <= 1530:
         
         print("  ✅ 장중 포트폴리오 및 점핑 양봉 스캔 완료")
     except Exception as e:
-        print(f"  ❌ 장중 포트폴리오 스캔 오류: {e}")
+        print(f"  ❌ 장중 포트폴리오 스캔 오류: {redact_secrets(e)}")
 
 # 5. 외부 텔레그램 채널 실시간 속보 & 단타 모니터링 (복수 채널 지원)
 # ── 감시 대상 채널 목록 (채널명, 웹 URL, 상태 키) ──
@@ -779,11 +786,11 @@ try:
                 _save_state()
 
         except Exception as ch_e:
-            print(f"  ⚠️ {ch_name} 모니터링 개별 오류: {ch_e}")
+            print(f"  ⚠️ {ch_name} 모니터링 개별 오류: {redact_secrets(ch_e)}")
             continue
 
 except Exception as e:
-    print(f"  ❌ 외부 채널 모니터링 전체 오류: {e}")
+    print(f"  ❌ 외부 채널 모니터링 전체 오류: {redact_secrets(e)}")
 
 # ── 6. 텔레그램 대기 중인 사용자 원터치 버튼 & 대화형 명령어 즉시 응답 ──
 try:
@@ -803,6 +810,10 @@ try:
                     u_text = u_msg.get('text', '')
                     
                     if u_text and u_sender:
+                        # 보안: 등록된 대표 채팅 ID만 명령 허용
+                        if str(u_sender) != str(chat_id).strip():
+                            print(f"🚫 [Cloud Runner] 미등록 사용자({u_sender}) 명령 차단")
+                            continue
                         print(f"💬 [Cloud Runner] 텔레그램 사용자 버튼/명령어 감지: '{u_text}' from {u_sender}")
                         
                         def _cloud_context_fn(q_type, **kw):
@@ -880,6 +891,6 @@ try:
                     req.get(f"https://api.telegram.org/bot{token}/getUpdates?offset={last_upd_id + 1}&timeout=1", timeout=3)
 
 except Exception as cmd_err:
-    print(f"DEBUG: Cloud Runner 텔레그램 명령어 처리 오류: {cmd_err}")
+    print(f"DEBUG: Cloud Runner 텔레그램 명령어 처리 오류: {redact_secrets(cmd_err)}")
 
 print("🏁 [Cloud Runner] 완료")

@@ -7,9 +7,9 @@ echo.
 set PYTHONUTF8=1
 
 if exist .\.venv\Scripts\python.exe (
-    .\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 0.0.0.0 --port 8000 --reload
+    .\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
 ) else (
-    python -m uvicorn backend.main:app --host 0.0.0.0 --port 8000 --reload
+    python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
 )
 
 pause

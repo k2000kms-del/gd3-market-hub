@@ -7,7 +7,7 @@
 ## 1. ⚡ 프로젝트 A: Fast Web 대시보드 (권장 - 0.01초 속도)
 * **폴더 위치**: `fast_web_dashboard/`
 * **기술 스택**: FastAPI + Plotly.js + Vanilla Web UI
-* **접속 주소**: `http://localhost:8000` (외부/태블릿: `http://180.230.74.56:8000`)
+* **접속 주소**: `http://localhost:8000`
 * **특징**: 
   - 0.01초 반응 속도, 화면 깜빡임 0%, 5개 핵심 탭
   - 뉴스 아래 볼린저 밴드(20,2) 시장 에너지 카드 & 콤보 차트 통합
@@ -17,7 +17,7 @@
   - 또는 파워셸에서:
     ```powershell
     cd fast_web_dashboard
-    $env:PYTHONUTF8="1"; ..\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 0.0.0.0 --port 8000
+    $env:PYTHONUTF8="1"; ..\.venv\Scripts\python.exe -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
     ```
 
 ---

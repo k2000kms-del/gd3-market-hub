@@ -8,6 +8,13 @@ last_update_id를 data/last_update_id.json에 저장/복원하여
 다음 Actions 실행 시 이어받아 메시지 중복 처리를 방지합니다.
 """
 import os
+
+try:
+    from notifier_fixes import redact_secrets
+except Exception:
+    def redact_secrets(text) -> str:
+        import re as _re
+        return _re.sub(r"bot\d{5,}:[A-Za-z0-9_-]{20,}", "bot***", str(text))
 import sys
 import json
 import time
@@ -48,7 +55,7 @@ def _save_last_update_id(uid):
         with open(STATE_FILE, 'w', encoding='utf-8') as f:
             json.dump({'last_update_id': uid, 'saved_at': datetime.now(KST).isoformat()}, f, ensure_ascii=False, indent=2)
     except Exception as e:
-        print(f"last_update_id 저장 실패: {e}")
+        print(f"last_update_id 저장 실패: {redact_secrets(e)}")
 
 
 def _load_secrets():
@@ -127,7 +134,7 @@ def _build_context_fn():
                 return {'kospi_close': ks_c, 'kospi_chg': 0.0,
                         'b_ma5': 12.0, 'b_status': '수급 안정', 'stock_ratio': 70, 'cash_ratio': 30}
         except Exception as ex:
-            print(f"context_fn 오류: {ex}")
+            print(f"context_fn 오류: {redact_secrets(ex)}")
         return {}
 
     return context_fn
@@ -136,6 +143,7 @@ def _build_context_fn():
 def run_poll_loop(token, default_chat_id):
     from telegram_notifier import process_incoming_command
 
+    owner_chat_id = str(default_chat_id or '').strip()
     last_update_id = _load_last_update_id()
     context_fn = _build_context_fn()
     start_time = time.time()
@@ -157,17 +165,25 @@ def run_poll_loop(token, default_chat_id):
                         chat = msg.get('chat', {})
                         sender_id = str(chat.get('id', ''))
                         text = msg.get('text', '')
+                        allowed = (not owner_chat_id) or (sender_id == owner_chat_id)
                         cb = upd.get('callback_query')
                         if cb:
-                            sender_id = str(cb.get('from', {}).get('id', sender_id))
+                            cb_from = str(cb.get('from', {}).get('id', sender_id))
+                            cb_chat = str((cb.get('message') or {}).get('chat', {}).get('id', ''))
+                            allowed = (not owner_chat_id) or (owner_chat_id in (cb_from, cb_chat))
+                            sender_id = cb_from
                             text = cb.get('data', text)
                             cb_id = cb.get('id')
-                            if cb_id:
+                            if cb_id and allowed:
                                 try:
                                     ack_url = f"https://api.telegram.org/bot{token}/answerCallbackQuery?callback_query_id={cb_id}"
                                     urllib.request.urlopen(urllib.request.Request(ack_url, headers={'User-Agent': 'GD3-CloudBot/1.0'}), timeout=3)
                                 except Exception:
                                     pass
+                        if not allowed:
+                            if text and sender_id:
+                                print(f"[{datetime.now(KST).strftime('%H:%M:%S')}] 🚫 미등록 사용자 [{sender_id}] 명령 차단")
+                            continue
                         if text and sender_id:
                             print(f"[{datetime.now(KST).strftime('%H:%M:%S')}] 수신 [{sender_id}]: {text[:80]}")
                             try:
@@ -175,10 +191,10 @@ def run_poll_loop(token, default_chat_id):
                                                          cmd_text=text, context_fn=context_fn)
                                 processed_count += 1
                             except Exception as cmd_err:
-                                print(f"명령 처리 오류: {cmd_err}")
+                                print(f"명령 처리 오류: {redact_secrets(cmd_err)}")
         except Exception as e:
             err_str = str(e)
-            print(f"[{datetime.now(KST).strftime('%H:%M:%S')}] 폴링 대기/오류: {err_str}")
+            print(f"[{datetime.now(KST).strftime('%H:%M:%S')}] 폴링 대기/오류: {redact_secrets(err_str)}")
             if "409" in err_str:
                 print("💡 [상호 양보] 로컬 PC 데몬이 활성화되어 실시간 응답 중입니다. 클라우드 러너는 역할을 양보하고 정상 조기 종료합니다.")
                 break
@@ -200,7 +216,7 @@ if __name__ == '__main__':
     if not token:
         print("TELEGRAM_BOT_TOKEN 미설정. GitHub Secrets 확인 필요.")
         sys.exit(1)
-    print(f"Bot Token: {token[:10]}...{token[-5:]}")
+    print("Bot Token: 설정됨 (값 미출력)")
     print(f"Master Chat ID: {chat_id}")
     last_uid = run_poll_loop(token, chat_id)
     _save_last_update_id(last_uid)
