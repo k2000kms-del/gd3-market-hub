@@ -4614,7 +4614,7 @@ if st.sidebar.button("Gemini Flash 3.8에게 질문하기", width='stretch'):
                     st.sidebar.warning("⏳ 현재 구글 AI 서버에 요청이 집중되어 일시적으로 응답이 지연되고 있습니다.\n잠시 후(10~30초) 다시 질문해 주시면 정상적으로 답변드립니다.")
                 elif "정식 키" in str(last_err):
                     st.sidebar.error(f"❌ AI 답변 생성 오류:\n{last_err}")
-                    st.sidebar.info("💡 사이드바의 '🔑 Gemini API Key 변경' 메뉴를 열고 구글 AI 스튜디오 키를 붙여넣은 뒤 [💾 영구 저장]을 눌러주세요.")
+                    st.sidebar.info("💡 서버에 저장된 GEMINI_API_KEY가 유효하지 않습니다. Streamlit Cloud 앱 Settings → Secrets에서 Google AI Studio 정식 키로 업데이트해 주세요.")
                 else:
                     st.sidebar.error(f"❌ AI 답변 생성 오류:\n{last_err}")
                     st.sidebar.info("💡 잠시 후 다시 질문하기 버튼을 눌러주시면 즉시 정상 생성됩니다.")
