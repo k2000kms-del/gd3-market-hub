@@ -264,14 +264,7 @@ def get_supabase():
     if supabase is not None:
         return supabase
     try:
-        url = None
-        key = None
-        if hasattr(st, "secrets"):
-            url = st.secrets.get("SUPABASE_URL")
-            key = st.secrets.get("SUPABASE_ANON_KEY")
-        if not url or not key:
-            url = os.environ.get("SUPABASE_URL")
-            key = os.environ.get("SUPABASE_ANON_KEY")
+        url, key = _get_supabase_credentials()
         if url and key:
             from supabase import create_client
             supabase = create_client(url, key)
@@ -285,8 +278,15 @@ def _get_supabase_credentials():
     url, key = "", ""
     try:
         if hasattr(st, "secrets"):
-            url = st.secrets.get("SUPABASE_URL", "") or ""
-            key = st.secrets.get("SUPABASE_ANON_KEY", "") or ""
+            # Streamlit Secrets는 버전에 따라 .get()이 없을 수 있어 [] 직접 접근 우선
+            try:
+                url = st.secrets["SUPABASE_URL"] or ""
+            except Exception:
+                url = st.secrets.get("SUPABASE_URL", "") or ""
+            try:
+                key = st.secrets["SUPABASE_ANON_KEY"] or ""
+            except Exception:
+                key = st.secrets.get("SUPABASE_ANON_KEY", "") or ""
     except Exception:
         pass
     if not url:

@@ -471,8 +471,14 @@ def _get_supabase_creds():
     if not url or not key:
         try:
             import streamlit as _st
-            url = url or str(_st.secrets.get("SUPABASE_URL", "") or "")
-            key = key or str(_st.secrets.get("SUPABASE_ANON_KEY", "") or "")
+            try:
+                url = url or str(_st.secrets["SUPABASE_URL"] or "")
+            except Exception:
+                url = url or str(_st.secrets.get("SUPABASE_URL", "") or "")
+            try:
+                key = key or str(_st.secrets["SUPABASE_ANON_KEY"] or "")
+            except Exception:
+                key = key or str(_st.secrets.get("SUPABASE_ANON_KEY", "") or "")
         except Exception:
             pass
     return str(url or "").strip().rstrip("/"), str(key or "").strip()
