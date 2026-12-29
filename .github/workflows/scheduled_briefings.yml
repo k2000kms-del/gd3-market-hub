@@ -73,6 +73,7 @@ jobs:
 
       - name: Run Dedicated Briefing Sender
         env:
+          MODE: ${{ github.event.inputs.mode || github.event.client_payload.mode || 'auto' }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -81,7 +82,6 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
         run: |
-          MODE="${{ github.event.inputs.mode || github.event.client_payload.mode || 'auto' }}"
           case "$MODE" in
             morning)     python cloud_runner.py --force-morning --briefing-only ;;
             us-closing)  python cloud_runner.py --force-us-closing --briefing-only ;;
