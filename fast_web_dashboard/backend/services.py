@@ -464,9 +464,109 @@ def _fetch_remote_portfolio() -> Optional[dict]:
     return None
 
 
+def _get_supabase_creds():
+    """Supabase URL / ANON_KEY 조회 (환경변수·로컬 secrets → Streamlit secrets 순)."""
+    url = _get_secret("SUPABASE_URL", "")
+    key = _get_secret("SUPABASE_ANON_KEY", "")
+    if not url or not key:
+        try:
+            import streamlit as _st
+            url = url or str(_st.secrets.get("SUPABASE_URL", "") or "")
+            key = key or str(_st.secrets.get("SUPABASE_ANON_KEY", "") or "")
+        except Exception:
+            pass
+    return str(url or "").strip().rstrip("/"), str(key or "").strip()
+
+
+def _fetch_portfolio_from_supabase() -> Optional[dict]:
+    """Supabase REST API로 포트폴리오 조회 (공개 저장소에 없는 개인 포트폴리오 복구용)."""
+    url, key = _get_supabase_creds()
+    if not url or not key:
+        return None
+    try:
+        r = requests.get(
+            f"{url}/rest/v1/portfolio",
+            params={"select": "*"},
+            headers={"apikey": key, "Authorization": f"Bearer {key}"},
+            timeout=8,
+        )
+        if r.status_code == 200:
+            rows = r.json()
+            if isinstance(rows, list) and rows:
+                out = {}
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    raw = str(row.get('code', '') or '').strip()
+                    if not raw:
+                        continue
+                    code = raw.zfill(6)
+                    out[code] = {
+                        'name': str(row.get('name') or '').strip() or code,
+                        'entry_price': float(row.get('entry_price') or 0.0),
+                        'qty': float(row.get('qty') or 0.0),
+                        'stop_loss': float(row.get('stop_loss') or 0.0),
+                    }
+                return out or None
+    except Exception as e:
+        print(f"DEBUG: _fetch_portfolio_from_supabase failed: {e}")
+    return None
+
+
+def _sync_portfolio_to_supabase(portfolio: dict) -> bool:
+    """Supabase REST API로 포트폴리오 동기화 (삭제 + upsert)."""
+    url, key = _get_supabase_creds()
+    if not url or not key:
+        return False
+    headers = {
+        'apikey': key,
+        'Authorization': f'Bearer {key}',
+        'Content-Type': 'application/json',
+        'Prefer': 'resolution=merge-duplicates,return=minimal',
+    }
+    try:
+        r = requests.get(
+            f"{url}/rest/v1/portfolio",
+            params={"select": "code"},
+            headers={"apikey": key, "Authorization": f"Bearer {key}"},
+            timeout=8,
+        )
+        if r.status_code == 200:
+            db_codes = {
+                str(row.get('code', '') or '').strip().zfill(6)
+                for row in (r.json() or [])
+                if isinstance(row, dict) and str(row.get('code', '') or '').strip()
+            }
+            curr_codes = {str(k).strip().zfill(6) for k in portfolio.keys()}
+            for del_code in (db_codes - curr_codes):
+                requests.delete(
+                    f"{url}/rest/v1/portfolio",
+                    params={"code": f"eq.{del_code}"},
+                    headers=headers,
+                    timeout=8,
+                )
+        rows = []
+        for code, item in portfolio.items():
+            stop_v = item.get('stop_loss')
+            rows.append({
+                'code': str(code).strip().zfill(6),
+                'name': str(item.get('name', '')),
+                'entry_price': float(item.get('entry_price', 0.0) or 0.0),
+                'qty': float(item.get('qty', 0.0) or 0.0),
+                'stop_loss': float(stop_v) if stop_v else None,
+            })
+        if rows:
+            rr = requests.post(f"{url}/rest/v1/portfolio", headers=headers, json=rows, timeout=8)
+            return rr.status_code in (200, 201, 204)
+        return True
+    except Exception as e:
+        print(f"DEBUG: _sync_portfolio_to_supabase failed: {e}")
+        return False
+
+
 @_cached(ttl=30)
 def load_portfolio() -> dict:
-    """포트폴리오 로드 (로컬 JSON 최우선 1ms 반환)"""
+    """포트폴리오 로드 (로컬 JSON 최우선 1ms 반환 → Supabase → GitHub 원격)"""
     path = _portfolio_path()
     if os.path.exists(path):
         try:
@@ -476,6 +576,17 @@ def load_portfolio() -> dict:
                     return data
         except Exception:
             pass
+
+    # 2순위: Supabase (배포 환경에 로컬 JSON이 없을 때 개인 포트폴리오 복구)
+    sb_port = _fetch_portfolio_from_supabase()
+    if sb_port:
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'w', encoding='utf-8') as f:
+                json.dump(sb_port, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+        return sb_port
 
     remote = _fetch_remote_portfolio()
     if remote is not None:
@@ -490,15 +601,20 @@ def load_portfolio() -> dict:
 
 
 def save_portfolio(portfolio: dict) -> bool:
-    """포트폴리오 저장 (로컬 + GitHub)"""
+    """포트폴리오 저장 (로컬 + Supabase + GitHub)"""
     path = _portfolio_path()
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, 'w', encoding='utf-8') as f:
             json.dump(portfolio, f, ensure_ascii=False, indent=2)
+        with _cache_lock:
+            _cache.clear()
     except Exception as e:
         print(f"DEBUG: save_portfolio local failed: {e}")
         return False
+
+    # Supabase 동기화 (배포 환경 영구 보존)
+    _sync_portfolio_to_supabase(portfolio)
 
     gh_token = _get_secret("GITHUB_TOKEN")
     if gh_token:
@@ -848,6 +964,103 @@ def get_kis_minute_history(app_key: str, app_secret: str, code: str) -> list:
 
 
 # ══════════════════════════════════════════════════════════════
+# Gemini 최신 모델 동적 선택 (최소 3.8 보장 / 2.5 폴백 금지)
+# ══════════════════════════════════════════════════════════════
+_GEMINI_MIN_VERSION = (3, 8)
+_GEMINI_STATIC_FALLBACK = [
+    'gemini-4-neon',
+    'gemini-4-carbon',
+    'gemini-4-hydrogen',
+    'gemini-4-helium',
+    'gemini-helium',
+    'gemini-3.8-flash',
+]
+_GEMINI_MODELS_CACHE = {'ts': 0.0, 'models': []}
+_GEMINI_MODEL_FAIL_UNTIL = {}
+
+def _gemini_model_version(name):
+    """모델명에서 (메이저, 마이너) 버전 추출. 판별 불가 시 None."""
+    m = re.search(r'gemini-(\d+)(?:\.(\d+))?', (name or '').lower())
+    if m:
+        return int(m.group(1)), int(m.group(2) or 0)
+    if 'helium' in (name or '').lower():
+        return (4, 0)
+    return None
+
+def _is_usable_gemini_model(name):
+    """텍스트 생성용 Gemini 모델 중 3.8 이상만 허용."""
+    n = (name or '').strip().lower()
+    if not n.startswith('gemini-'):
+        return False
+    bad_tokens = (
+        'tts', 'image', 'live', 'audio', 'embedding', 'embed', 'aqa',
+        'transcribe', 'speech', 'robotics', 'computer-use', 'preview',
+        'exp', 'customtools', 'nano-banana',
+    )
+    if any(tok in n for tok in bad_tokens):
+        return False
+    ver = _gemini_model_version(n)
+    return bool(ver and ver >= _GEMINI_MIN_VERSION)
+
+def _get_gemini_candidate_models(api_key, limit=8):
+    """ListModels로 최신 사용 가능 모델을 조회해 최신순 후보 목록 반환.
+    - 3.8 미만(2.5 등) 모델은 절대 포함하지 않음
+    - API 조회 실패 시에도 3.8+ 정적 후보만 사용
+    """
+    now = time.time()
+    models = []
+    if _GEMINI_MODELS_CACHE['models'] and now - _GEMINI_MODELS_CACHE['ts'] < 3600:
+        models = list(_GEMINI_MODELS_CACHE['models'])
+    elif api_key:
+        try:
+            r = requests.get(
+                'https://generativelanguage.googleapis.com/v1beta/models',
+                params={'key': api_key, 'pageSize': 200},
+                timeout=8,
+            )
+            if r.status_code == 200:
+                listed = []
+                for item in (r.json().get('models') or []):
+                    nm = str(item.get('name', '')).replace('models/', '')
+                    if 'generateContent' not in (item.get('supportedGenerationMethods') or []):
+                        continue
+                    if not _is_usable_gemini_model(nm):
+                        continue
+                    listed.append(nm)
+                listed.sort(
+                    key=lambda x: ((_gemini_model_version(x) or (0, 0)), 0 if 'lite' not in x.lower() else -1),
+                    reverse=True,
+                )
+                if listed:
+                    models = listed
+                    _GEMINI_MODELS_CACHE['ts'] = now
+                    _GEMINI_MODELS_CACHE['models'] = list(listed)
+        except Exception:
+            pass
+    if not models:
+        models = list(_GEMINI_STATIC_FALLBACK)
+    alive = [m for m in models if _GEMINI_MODEL_FAIL_UNTIL.get(m, 0) <= now]
+    cooling = [m for m in models if _GEMINI_MODEL_FAIL_UNTIL.get(m, 0) > now]
+    ordered = alive + cooling
+    for fb in _GEMINI_STATIC_FALLBACK:
+        if fb not in ordered:
+            ordered.append(fb)
+    return ordered[:limit]
+
+def _mark_gemini_model_failure(model_name, status_code=None):
+    """실패한 모델을 일정 시간 쿨다운 처리해 매 요청마다 재시도하지 않도록 함."""
+    now = time.time()
+    if status_code == 429:
+        ttl = 300
+    elif status_code == 404:
+        ttl = 3600
+    elif status_code == 503:
+        ttl = 60
+    else:
+        return
+    _GEMINI_MODEL_FAIL_UNTIL[model_name] = now + ttl
+
+# ══════════════════════════════════════════════════════════════
 # Gemini AI 코멘터리 서비스
 # ══════════════════════════════════════════════════════════════
 
@@ -872,7 +1085,8 @@ def get_gemini_commentary_simple(code: str, name: str, api_key: str,
             f'[주의] 매수/매도 추천 문구는 절대 금지. 리스크 언급 포함.'
         )
         headers = {'Content-Type': 'application/json'}
-        models = ['gemini-3.8-flash', 'gemini-3.7-flash']
+        # 최신 모델 동적 순회 (최소 3.8 보장, 2.5 폴백 금지)
+        models = _get_gemini_candidate_models(api_key)
         for model in models:
             try:
                 url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}'
@@ -883,6 +1097,8 @@ def get_gemini_commentary_simple(code: str, name: str, api_key: str,
                     candidates = res.json().get('candidates', [])
                     if candidates:
                         return candidates[0]['content']['parts'][0]['text'].strip()
+                else:
+                    _mark_gemini_model_failure(model, res.status_code)
             except Exception:
                 continue
     except Exception as e:

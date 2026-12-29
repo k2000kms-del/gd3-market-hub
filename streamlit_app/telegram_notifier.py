@@ -1410,12 +1410,111 @@ def _get_gemini_api_key() -> str:
                     pass
     return (k or "").strip()
 
+# ── Gemini 최신 모델 동적 선택 (최소 3.8 보장 / 2.5 폴백 금지) ─────────
+_GEMINI_MIN_VERSION = (3, 8)
+_GEMINI_STATIC_FALLBACK = [
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-4-hydrogen",
+    "gemini-4-helium",
+    "gemini-helium",
+    "gemini-3.8-flash",
+]
+_GEMINI_MODELS_CACHE = {"ts": 0.0, "models": []}
+_GEMINI_MODEL_FAIL_UNTIL = {}
+
+def _gemini_model_version(name):
+    """모델명에서 (메이저, 마이너) 버전 추출. 판별 불가 시 None."""
+    import re
+    m = re.search(r'gemini-(\d+)(?:\.(\d+))?', (name or '').lower())
+    if m:
+        return int(m.group(1)), int(m.group(2) or 0)
+    if 'helium' in (name or '').lower():
+        return (4, 0)
+    return None
+
+def _is_usable_gemini_model(name):
+    """텍스트 생성용 Gemini 모델 중 3.8 이상만 허용."""
+    n = (name or '').strip().lower()
+    if not n.startswith('gemini-'):
+        return False
+    bad_tokens = (
+        'tts', 'image', 'live', 'audio', 'embedding', 'embed', 'aqa',
+        'transcribe', 'speech', 'robotics', 'computer-use', 'preview',
+        'exp', 'customtools', 'nano-banana',
+    )
+    if any(tok in n for tok in bad_tokens):
+        return False
+    ver = _gemini_model_version(n)
+    return bool(ver and ver >= _GEMINI_MIN_VERSION)
+
+def _get_gemini_candidate_models(api_key, limit=8):
+    """ListModels로 최신 사용 가능 모델을 조회해 최신순 후보 목록 반환.
+    - 3.8 미만(2.5 등) 모델은 절대 포함하지 않음
+    - API 조회 실패 시에도 3.8+ 정적 후보만 사용
+    """
+    import time
+    import requests
+    now = time.time()
+    models = []
+    if _GEMINI_MODELS_CACHE["models"] and now - _GEMINI_MODELS_CACHE["ts"] < 3600:
+        models = list(_GEMINI_MODELS_CACHE["models"])
+    elif api_key:
+        try:
+            r = requests.get(
+                "https://generativelanguage.googleapis.com/v1beta/models",
+                params={"key": api_key, "pageSize": 200},
+                timeout=8,
+            )
+            if r.status_code == 200:
+                listed = []
+                for item in (r.json().get("models") or []):
+                    nm = str(item.get("name", "")).replace("models/", "")
+                    if "generateContent" not in (item.get("supportedGenerationMethods") or []):
+                        continue
+                    if not _is_usable_gemini_model(nm):
+                        continue
+                    listed.append(nm)
+                listed.sort(
+                    key=lambda x: ((_gemini_model_version(x) or (0, 0)), 0 if 'lite' not in x.lower() else -1),
+                    reverse=True,
+                )
+                if listed:
+                    models = listed
+                    _GEMINI_MODELS_CACHE["ts"] = now
+                    _GEMINI_MODELS_CACHE["models"] = list(listed)
+        except Exception:
+            pass
+    if not models:
+        models = list(_GEMINI_STATIC_FALLBACK)
+    alive = [m for m in models if _GEMINI_MODEL_FAIL_UNTIL.get(m, 0) <= now]
+    cooling = [m for m in models if _GEMINI_MODEL_FAIL_UNTIL.get(m, 0) > now]
+    ordered = alive + cooling
+    for fb in _GEMINI_STATIC_FALLBACK:
+        if fb not in ordered:
+            ordered.append(fb)
+    return ordered[:limit]
+
+def _mark_gemini_model_failure(model_name, status_code=None):
+    """실패한 모델을 일정 시간 쿨다운 처리해 매 요청마다 재시도하지 않도록 함."""
+    import time
+    now = time.time()
+    if status_code == 429:
+        ttl = 300
+    elif status_code == 404:
+        ttl = 3600
+    elif status_code == 503:
+        ttl = 60
+    else:
+        return
+    _GEMINI_MODEL_FAIL_UNTIL[model_name] = now + ttl
+
 def _call_gemini_raw(prompt: str, api_key: str, timeout: int = 25) -> str:
-    """Gemini Flash REST API를 호출하여 텍스트 요약 생성 (gemini-2.5-flash -> gemini-2.5-flash-lite 순차 호출)."""
+    """Gemini 최신(3.8+) REST API를 호출하여 텍스트 요약 생성 (2.5 폴백 금지)."""
     if not api_key:
         return ""
     import requests
-    models = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+    models = _get_gemini_candidate_models(api_key)
     headers = {"Content-Type": "application/json"}
     for model in models:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
@@ -1434,6 +1533,8 @@ def _call_gemini_raw(prompt: str, api_key: str, timeout: int = 25) -> str:
                         text_res = parts[0].get('text', '').strip()
                         if len(text_res) >= 20:
                             return text_res
+            else:
+                _mark_gemini_model_failure(model, r.status_code)
         except Exception:
             continue
     return ""
@@ -3242,7 +3343,7 @@ def reply_ai_market_analysis(
             f"🎯 <b>3. 실전 투자자 액션 가이드</b>\n"
             f"(대표님이 지금 취해야 할 구체적인 포지션, 목표가/손절선 기준, 비중 조절 팁 2문장 제시)\n"
             f"━━━━━━━━━━━━━━━━━━\n"
-            f"<i>⚡ GD 3.0 퀀트 & Gemini Flash 2.5 초고속 연동</i>"
+            f"<i>⚡ GD 3.0 퀀트 & Gemini 최신 모델(3.8+) 초고속 연동</i>"
         )
         try:
             ai_res = _call_gemini_raw(prompt, gemini_key, timeout=12)
@@ -4127,7 +4228,7 @@ def send_aggregated_channel_briefing(
 ) -> bool:
     """
     여러 개로 쪼개져 올라온 외부 채널(사자노트 등)의 시황/통계/분석글들을
-    하나로 모아(취합하여), Gemini 3.8/3.7 Flash가 핵심과 대응 가이드를
+    하나로 모아(취합하여), Gemini 최신 모델(3.8+)이 핵심과 대응 가이드를
     일목요연하게 정리한 '단 하나의 통합 스마트 브리핑'으로 발송.
     (야간/주말 자동 무음, 원클릭 버튼 탑재, 수치/종목 자동 시각 강조)
     """

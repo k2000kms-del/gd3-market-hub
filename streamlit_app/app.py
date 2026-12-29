@@ -280,6 +280,71 @@ def get_supabase():
         print(f"DEBUG: get_supabase error: {redact_secrets(e)}")
     return None
 
+def _get_supabase_credentials():
+    """Supabase URL / ANON_KEY를 st.secrets → 환경변수 순으로 조회 (값은 출력하지 않음)."""
+    url, key = "", ""
+    try:
+        if hasattr(st, "secrets"):
+            url = st.secrets.get("SUPABASE_URL", "") or ""
+            key = st.secrets.get("SUPABASE_ANON_KEY", "") or ""
+    except Exception:
+        pass
+    if not url:
+        url = os.environ.get("SUPABASE_URL", "") or ""
+    if not key:
+        key = os.environ.get("SUPABASE_ANON_KEY", "") or ""
+    return str(url).strip().rstrip("/"), str(key).strip()
+
+def fetch_supabase_portfolio_rest():
+    """Supabase REST API로 포트폴리오 직접 조회 (supabase 패키지 초기화 실패 대비)."""
+    url, key = _get_supabase_credentials()
+    if not url or not key:
+        return None
+    try:
+        r = requests.get(
+            f"{url}/rest/v1/portfolio",
+            params={"select": "*"},
+            headers={"apikey": key, "Authorization": f"Bearer {key}"},
+            timeout=8,
+        )
+        if r.status_code == 200:
+            rows = r.json()
+            if isinstance(rows, list) and rows:
+                return rows
+    except Exception as e:
+        print(f"DEBUG: fetch_supabase_portfolio_rest failed: {redact_secrets(e)}")
+    return None
+
+def _normalize_portfolio_rows(rows):
+    """Supabase portfolio 행 목록을 {종목코드: 종목정보} 딕셔너리로 변환."""
+    port_dict = {}
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        raw_code = str(r.get('code', '') or '').strip()
+        if not raw_code:
+            continue
+        c = raw_code.zfill(6)
+        try:
+            entry_price = float(r.get('entry_price') or 0.0)
+        except Exception:
+            entry_price = 0.0
+        try:
+            qty = float(r.get('qty') or 0.0)
+        except Exception:
+            qty = 0.0
+        try:
+            stop_loss = float(r.get('stop_loss') or 0.0)
+        except Exception:
+            stop_loss = 0.0
+        port_dict[c] = {
+            "name": str(r.get('name') or '').strip() or c,
+            "entry_price": entry_price,
+            "qty": qty,
+            "stop_loss": stop_loss,
+        }
+    return port_dict
+
 # ── 수량 및 화폐 포맷 헬퍼 ───────────────────────────────────────
 def fmt_shares_korean(shares):
     s = safe_num(shares)
@@ -671,39 +736,39 @@ def _sync_and_load_csv_raw(fname):
 
 def load_portfolio(force_remote: bool = False):
     base_dir = os.path.dirname(os.path.abspath(__file__))
+    root_dir = os.path.dirname(base_dir)
     port_path = os.path.join(base_dir, 'data', 'my_portfolio.json')
 
     # [수정] force_remote가 아니면 세션 캐시를 Supabase보다 먼저 확인
     # → save_portfolio() 직후 st.rerun() 시 수정 내용이 즉시 반영됨
-    if not force_remote and 'session_portfolio' in st.session_state and st.session_state['session_portfolio']:
+    if not force_remote and st.session_state.get('session_portfolio'):
         return st.session_state['session_portfolio']
 
-    sb = get_supabase()
-    if sb:
+    # 1. Supabase 조회 (REST 직접 조회 우선 → supabase 클라이언트 폴백)
+    #    배포 환경에서 supabase 패키지 초기화가 실패해도 requests로 안전하게 로드
+    port_dict = {}
+    rows = fetch_supabase_portfolio_rest()
+    if rows:
+        port_dict = _normalize_portfolio_rows(rows)
+    if not port_dict:
+        sb = get_supabase()
+        if sb:
+            try:
+                res = sb.table("portfolio").select("*").execute()
+                if res and res.data:
+                    port_dict = _normalize_portfolio_rows(res.data)
+            except Exception:
+                pass
+    if port_dict:
+        st.session_state['session_portfolio'] = port_dict
         try:
-            res = sb.table("portfolio").select("*").execute()
-            if res and res.data:
-                port_dict = {}
-                for r in res.data:
-                    c = str(r['code']).strip().zfill(6)
-                    port_dict[c] = {
-                        "name": str(r.get('name', '')),
-                        "entry_price": float(r.get('entry_price', 0.0)),
-                        "qty": float(r.get('qty', 0.0)),
-                        "stop_loss": float(r.get('stop_loss', 0.0)) if r.get('stop_loss') else 0.0
-                    }
-                if port_dict:
-                    st.session_state['session_portfolio'] = port_dict
-                    try:
-                        os.makedirs(os.path.dirname(port_path), exist_ok=True)
-                        with open(port_path, 'w', encoding='utf-8') as f:
-                            json.dump(port_dict, f, ensure_ascii=False, indent=2)
-                        _backup_portfolio_daily(port_dict)
-                    except:
-                        pass
-                    return port_dict
+            os.makedirs(os.path.dirname(port_path), exist_ok=True)
+            with open(port_path, 'w', encoding='utf-8') as f:
+                json.dump(port_dict, f, ensure_ascii=False, indent=2)
+            _backup_portfolio_daily(port_dict)
         except Exception:
             pass
+        return port_dict
 
     if force_remote:
         remote_data = fetch_remote_portfolio()
@@ -715,20 +780,71 @@ def load_portfolio(force_remote: bool = False):
                 st.session_state['session_portfolio'] = remote_data
                 _backup_portfolio_daily(remote_data)
                 return remote_data
-            except:
+            except Exception:
                 pass
 
-    if os.path.exists(port_path):
+    # 2. 로컬/미러/백업 파일 순차 폴백
+    #    (공개 저장소에는 개인 포트폴리오 JSON이 커밋되지 않으므로 실행 환경에 따라 존재 여부가 다름)
+    candidate_paths = [
+        port_path,
+        os.path.join(root_dir, 'data', 'my_portfolio.json'),
+        os.path.join(base_dir, 'streamlit_app', 'data', 'my_portfolio.json'),
+        os.path.join(root_dir, 'streamlit_app', 'data', 'my_portfolio.json'),
+        os.path.join(base_dir, 'fast_web_dashboard', 'data', 'my_portfolio.json'),
+        os.path.join(root_dir, 'fast_web_dashboard', 'data', 'my_portfolio.json'),
+    ]
+    seen_paths = set()
+    for cand in candidate_paths:
+        cand_norm = os.path.normcase(os.path.abspath(cand))
+        if cand_norm in seen_paths:
+            continue
+        seen_paths.add(cand_norm)
+        if not os.path.exists(cand):
+            continue
         try:
-            with open(port_path, 'r', encoding='utf-8') as f:
+            with open(cand, 'r', encoding='utf-8') as f:
                 data = json.load(f)
-                if data:
-                    st.session_state['session_portfolio'] = data
-                    _backup_portfolio_daily(data)
-                    return data
+            if isinstance(data, dict) and data:
+                st.session_state['session_portfolio'] = data
+                _backup_portfolio_daily(data)
+                return data
         except Exception as e:
             print(f"DEBUG: load_portfolio local failed: {redact_secrets(e)}")
 
+    # 2-1. 일별 백업 중 가장 최신 파일 폴백
+    try:
+        backup_dirs = [
+            os.path.join(base_dir, 'data', 'backups'),
+            os.path.join(root_dir, 'data', 'backups'),
+            os.path.join(base_dir, 'streamlit_app', 'data', 'backups'),
+            os.path.join(root_dir, 'streamlit_app', 'data', 'backups'),
+            os.path.join(base_dir, 'fast_web_dashboard', 'data', 'backups'),
+            os.path.join(root_dir, 'fast_web_dashboard', 'data', 'backups'),
+        ]
+        backup_files = []
+        for bdir in dict.fromkeys(backup_dirs):
+            if not os.path.isdir(bdir):
+                continue
+            try:
+                for fn in os.listdir(bdir):
+                    if fn.startswith('my_portfolio_') and fn.endswith('.json'):
+                        bpath = os.path.join(bdir, fn)
+                        backup_files.append((os.path.getmtime(bpath), bpath))
+            except Exception:
+                continue
+        for _, bpath in sorted(backup_files, reverse=True):
+            try:
+                with open(bpath, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                if isinstance(data, dict) and data:
+                    st.session_state['session_portfolio'] = data
+                    return data
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+    # 3. GitHub 원격 저장소 폴백 (토큰이 있고 원격 파일이 존재하는 경우)
     remote_data = fetch_remote_portfolio()
     if remote_data is not None:
         try:
@@ -737,7 +853,7 @@ def load_portfolio(force_remote: bool = False):
                 json.dump(remote_data, f, ensure_ascii=False, indent=2)
             _backup_portfolio_daily(remote_data)
             st.session_state['session_portfolio'] = remote_data
-        except:
+        except Exception:
             pass
         return remote_data
 
@@ -776,34 +892,87 @@ def _save_portfolio_to_github(portfolio):
     except Exception as e:
         print(f"DEBUG: _save_portfolio_to_github failed: {redact_secrets(e)}")
 
+def _sync_portfolio_to_supabase_rest(portfolio):
+    """Supabase REST API로 포트폴리오 동기화 (삭제 + upsert). 성공 시 True."""
+    url, key = _get_supabase_credentials()
+    if not url or not key:
+        return False
+    headers = {
+        "apikey": key,
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+        "Prefer": "resolution=merge-duplicates,return=minimal",
+    }
+    try:
+        r = requests.get(
+            f"{url}/rest/v1/portfolio",
+            params={"select": "code"},
+            headers={"apikey": key, "Authorization": f"Bearer {key}"},
+            timeout=8,
+        )
+        if r.status_code == 200:
+            db_codes = {
+                str(row.get('code', '') or '').strip().zfill(6)
+                for row in (r.json() or [])
+                if isinstance(row, dict) and str(row.get('code', '') or '').strip()
+            }
+            curr_codes = {str(k).strip().zfill(6) for k in portfolio.keys()}
+            for del_code in (db_codes - curr_codes):
+                requests.delete(
+                    f"{url}/rest/v1/portfolio",
+                    params={"code": f"eq.{del_code}"},
+                    headers=headers,
+                    timeout=8,
+                )
+
+        rows = []
+        for code, item in portfolio.items():
+            stop_v = item.get('stop_loss')
+            rows.append({
+                "code": str(code).strip().zfill(6),
+                "name": str(item.get('name', '')),
+                "entry_price": float(item.get('entry_price', 0.0) or 0.0),
+                "qty": float(item.get('qty', 0.0) or 0.0),
+                "stop_loss": float(stop_v) if stop_v else None,
+            })
+        if rows:
+            rr = requests.post(f"{url}/rest/v1/portfolio", headers=headers, json=rows, timeout=8)
+            return rr.status_code in (200, 201, 204)
+        return True
+    except Exception as e:
+        print(f"DEBUG: _sync_portfolio_to_supabase_rest failed: {redact_secrets(e)}")
+        return False
+
 def save_portfolio(portfolio):
     base_dir = os.path.dirname(os.path.abspath(__file__))
     root_dir = os.path.dirname(base_dir)
 
     st.session_state['session_portfolio'] = portfolio
 
-    # 1. Supabase 동기화
-    sb = get_supabase()
-    if sb:
-        try:
-            existing_res = sb.table("portfolio").select("code").execute()
-            if existing_res and existing_res.data:
-                db_codes = {str(r['code']).strip().zfill(6) for r in existing_res.data}
-                curr_codes = {str(k).strip().zfill(6) for k in portfolio.keys()}
-                for del_code in (db_codes - curr_codes):
-                    sb.table("portfolio").delete().eq("code", del_code).execute()
+    # 1. Supabase 동기화 (REST 우선 → supabase 클라이언트 폴백)
+    rest_synced = _sync_portfolio_to_supabase_rest(portfolio)
+    if not rest_synced:
+        sb = get_supabase()
+        if sb:
+            try:
+                existing_res = sb.table("portfolio").select("code").execute()
+                if existing_res and existing_res.data:
+                    db_codes = {str(r['code']).strip().zfill(6) for r in existing_res.data}
+                    curr_codes = {str(k).strip().zfill(6) for k in portfolio.keys()}
+                    for del_code in (db_codes - curr_codes):
+                        sb.table("portfolio").delete().eq("code", del_code).execute()
 
-            for code, item in portfolio.items():
-                c_str = str(code).strip().zfill(6)
-                sb.table("portfolio").upsert({
-                    "code": c_str,
-                    "name": str(item.get('name', '')),
-                    "entry_price": float(item.get('entry_price', 0.0)),
-                    "qty": float(item.get('qty', 0.0)),
-                    "stop_loss": float(item.get('stop_loss', 0.0)) if item.get('stop_loss') else None
-                }).execute()
-        except Exception as sb_err:
-            print(f"DEBUG: Supabase save_portfolio error: {sb_err}")
+                for code, item in portfolio.items():
+                    c_str = str(code).strip().zfill(6)
+                    sb.table("portfolio").upsert({
+                        "code": c_str,
+                        "name": str(item.get('name', '')),
+                        "entry_price": float(item.get('entry_price', 0.0)),
+                        "qty": float(item.get('qty', 0.0)),
+                        "stop_loss": float(item.get('stop_loss', 0.0)) if item.get('stop_loss') else None
+                    }).execute()
+            except Exception as sb_err:
+                print(f"DEBUG: Supabase save_portfolio error: {sb_err}")
 
     # 2. 로컬 디렉터리 저장
     for p_dir in [os.path.join(base_dir, 'data'), os.path.join(root_dir, 'data')]:
@@ -821,14 +990,113 @@ def save_portfolio(portfolio):
     # 4. 일별 백업
     _backup_portfolio_daily(portfolio)
 
-# ── Gemini 3.7 / 3.6 Flash 최신 3단계 AI 코멘터리 엔진 ─────────
+# ── Gemini 최신 모델 동적 선택 (최소 3.8 보장 / 2.5 폴백 금지) ─────────
+_GEMINI_MIN_VERSION = (3, 8)
+_GEMINI_STATIC_FALLBACK = [
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-4-hydrogen",
+    "gemini-4-helium",
+    "gemini-helium",
+    "gemini-3.8-flash",
+]
+_GEMINI_MODELS_CACHE = {"ts": 0.0, "models": []}
+_GEMINI_MODEL_FAIL_UNTIL = {}
+
+def _gemini_model_version(name):
+    """모델명에서 (메이저, 마이너) 버전 추출. 판별 불가 시 None."""
+    m = re.search(r'gemini-(\d+)(?:\.(\d+))?', (name or '').lower())
+    if m:
+        return int(m.group(1)), int(m.group(2) or 0)
+    # 4세대 코드네임 계열 (예: gemini-helium)
+    if 'helium' in (name or '').lower():
+        return (4, 0)
+    return None
+
+def _is_usable_gemini_model(name):
+    """텍스트 생성용 Gemini 모델 중 3.8 이상만 허용."""
+    n = (name or '').strip().lower()
+    if not n.startswith('gemini-'):
+        return False
+    bad_tokens = (
+        'tts', 'image', 'live', 'audio', 'embedding', 'embed', 'aqa',
+        'transcribe', 'speech', 'robotics', 'computer-use', 'preview',
+        'exp', 'customtools', 'nano-banana',
+    )
+    if any(tok in n for tok in bad_tokens):
+        return False
+    ver = _gemini_model_version(n)
+    return bool(ver and ver >= _GEMINI_MIN_VERSION)
+
+def get_gemini_candidate_models(api_key, limit=8):
+    """ListModels로 최신 사용 가능 모델을 조회해 최신순 후보 목록 반환.
+    - 3.8 미만(2.5 등) 모델은 절대 포함하지 않음
+    - API 조회 실패 시에도 3.8+ 정적 후보만 사용
+    """
+    now = time.time()
+    models = []
+    if _GEMINI_MODELS_CACHE["models"] and now - _GEMINI_MODELS_CACHE["ts"] < 3600:
+        models = list(_GEMINI_MODELS_CACHE["models"])
+    elif api_key:
+        try:
+            r = requests.get(
+                "https://generativelanguage.googleapis.com/v1beta/models",
+                params={"key": api_key, "pageSize": 200},
+                timeout=8,
+            )
+            if r.status_code == 200:
+                listed = []
+                for item in (r.json().get("models") or []):
+                    nm = str(item.get("name", "")).replace("models/", "")
+                    if "generateContent" not in (item.get("supportedGenerationMethods") or []):
+                        continue
+                    if not _is_usable_gemini_model(nm):
+                        continue
+                    listed.append(nm)
+                # 최신 버전 우선, 동일 버전은 lite 후순위(그 외 API 순서 유지)
+                listed.sort(
+                    key=lambda x: ((_gemini_model_version(x) or (0, 0)), 0 if 'lite' not in x.lower() else -1),
+                    reverse=True,
+                )
+                if listed:
+                    models = listed
+                    _GEMINI_MODELS_CACHE["ts"] = now
+                    _GEMINI_MODELS_CACHE["models"] = list(listed)
+        except Exception:
+            pass
+    if not models:
+        models = list(_GEMINI_STATIC_FALLBACK)
+    # 최근 실패(404/429/503) 모델은 쿨다운 동안 뒤로 배치
+    alive = [m for m in models if _GEMINI_MODEL_FAIL_UNTIL.get(m, 0) <= now]
+    cooling = [m for m in models if _GEMINI_MODEL_FAIL_UNTIL.get(m, 0) > now]
+    ordered = alive + cooling
+    # 동적 목록에 3.8+ 정적 후보가 누락돼도 최소 하한 모델을 확보
+    for fb in _GEMINI_STATIC_FALLBACK:
+        if fb not in ordered:
+            ordered.append(fb)
+    return ordered[:limit]
+
+def mark_gemini_model_failure(model_name, status_code=None):
+    """실패한 모델을 일정 시간 쿨다운 처리해 매 요청마다 재시도하지 않도록 함."""
+    now = time.time()
+    if status_code == 429:
+        ttl = 300
+    elif status_code == 404:
+        ttl = 3600
+    elif status_code == 503:
+        ttl = 60
+    else:
+        return
+    _GEMINI_MODEL_FAIL_UNTIL[model_name] = now + ttl
+
+# ── Gemini 최신 3.8+ AI 코멘터리 엔진 ─────────
 def get_gemini_commentary(code="", name="", t_score=50.0, t_score_adj=50.0, s_score=50.0, change=0.0, market_cond="중립", cash_ratio=30, stock_ratio=70, api_key="",
                            recent_prices_str="", current_price=None, stop_loss_price=None,
                            recent_high_price=None, rsi=None, macd=None, macd_signal=None,
                            bb_upper=None, bb_middle=None, bb_lower=None,
                            vol_penalty=1.0, market_penalty=1.0, sector=None, raw_market_cond=None,
                            avg_price=None, supply_trend=None, recent_news=None, **kwargs):
-    """종목의 퀀트 지표 및 자산배분 비중을 기반으로 Gemini 3.7 / 3.6 Flash high/medium AI 리서치 코멘터리 생성"""
+    """종목의 퀀트 지표 및 자산배분 비중을 기반으로 Gemini 최신(3.8+) 모델 AI 리서치 코멘터리 생성"""
     if not api_key:
         raise RuntimeWarning("🔑 Gemini API Key가 설정되지 않아 AI 코멘터리를 출력할 수 없습니다. 좌측 사이드바에 키를 등록해 주세요.")
 
@@ -867,10 +1135,10 @@ def get_gemini_commentary(code="", name="", t_score=50.0, t_score_adj=50.0, s_sc
 
     prompt += "\n위 데이터를 종합하여 [1. 현재 상황 요약], [2. 기술적 차트 분석], [3. 매매 대응 전략] 3단계를 한국어로 자세히 작성해줘."
 
-    # 대표님 지침 엄수: 3.7 미만 절대 사용 금지 (3.8 Flash ➔ 3.7 Flash로만 제한)
+    # ListModels로 최신 모델을 동적 조회 (3.8 미만 절대 사용 금지, 4.x+ 자동 유지)
     pipeline_steps = [
-        ("gemini-3.8-flash", "high", {"thinkingBudget": 1024}, 30),
-        ("gemini-3.7-flash", "high", {"thinkingBudget": 1024}, 30),
+        (model_name, "high", {"thinkingBudget": 1024}, 30)
+        for model_name in get_gemini_candidate_models(api_key)
     ]
 
     last_err = None
@@ -903,16 +1171,18 @@ def get_gemini_commentary(code="", name="", t_score=50.0, t_score_adj=50.0, s_sc
                         if len(text_res) > 50:
                             get_gemini_commentary._last_level = reasoning_level
                             return text_res
-            elif r.status_code == 429:
-                is_quota_limit = True
+            else:
+                mark_gemini_model_failure(model_name, r.status_code)
+                if r.status_code == 429:
+                    is_quota_limit = True
                 continue
         except Exception:
             continue
         time.sleep(0.05)
 
-    friendly_err = "현재 Gemini 3.8/3.7 API 서버와의 통신이 지연되고 있습니다. 잠시 후 다시 시도해 주세요."
+    friendly_err = "현재 Gemini 최신(3.8+) API 서버와의 통신이 지연되고 있습니다. 잠시 후 다시 시도해 주세요."
     if is_quota_limit:
-        friendly_err = "Gemini 3.8/3.7 일일 사용 한도(Free Tier 20회/일)를 초과했습니다. 새로운 API Key를 등록하시거나 구글 AI 스튜디오 종량제를 연결해 주세요."
+        friendly_err = "Gemini 최신 모델 일일 사용 한도(Free Tier 20회/일)를 초과했습니다. 새로운 API Key를 등록하시거나 구글 AI 스튜디오 종량제를 연결해 주세요."
     raise RuntimeError(friendly_err)
 
 
@@ -4404,7 +4674,7 @@ with col_btn2:
     else:
         portfolio_sidebar_container.button("🗑️ 삭제", width='stretch', disabled=True, key=f"btn_port_del_dis_{_target_code}")
 st.sidebar.markdown('---')
-st.sidebar.markdown('### 🤖 Gemini Flash 3.8 실시간 투자 & 헬프 어드바이저')
+st.sidebar.markdown('### 🤖 Gemini 최신 모델(3.8+) 실시간 투자 & 헬프 어드바이저')
 st.sidebar.caption('대시보드 질문뿐만 아니라 **"현재 종목을 사야 할지, 팔아야 할지, 목표가는 얼마인지"** 실시간으로 자유롭게 질문하세요.')
 
 # 1. API Key 불러오기 및 입력창
@@ -4488,13 +4758,13 @@ gemini_prompt = st.sidebar.text_area(
     label_visibility="collapsed"
 )
 
-if st.sidebar.button("Gemini Flash 3.8에게 질문하기", width='stretch'):
+if st.sidebar.button("Gemini 최신 모델에게 질문하기", width='stretch'):
     if not gemini_api_key:
         st.sidebar.error("🔑 API Key를 먼저 입력해 주세요.")
     elif not gemini_prompt.strip():
         st.sidebar.warning("✏️ 질문을 입력해 주세요.")
     else:
-        with st.sidebar.spinner("🤖 Gemini Flash 3.8 AI가 실시간 분석 답변을 생성하는 중..."):
+        with st.sidebar.spinner("🤖 Gemini 최신 모델 AI가 실시간 분석 답변을 생성하는 중..."):
             diag_info = ""
             if attach_status:
                 cur_code = st.session_state.get('sel_code', '005930')
@@ -4555,12 +4825,8 @@ if st.sidebar.button("Gemini Flash 3.8에게 질문하기", width='stretch'):
 
 """
 
-            # Google Generative Language 정식 최신 모델 순회 (최신 버전 우선)
-            models_to_try = [
-                ("gemini-3.8-flash", 30),   # 1순위: 최신 플래그십 (실 호출 검증 완료)
-                ("gemini-3.7-flash", 25),   # 2순위: 차세대 고지능
-                ("gemini-2.5-flash", 20),   # 3순위: 안정 프로덕션 백업
-            ]
+            # Google Generative Language 최신 모델 동적 순회 (최소 3.8 보장, 2.5 폴백 금지)
+            models_to_try = [(m, 30) for m in get_gemini_candidate_models(gemini_api_key)]
 
             headers = {"Content-Type": "application/json"}
             system_instruction = (
@@ -4596,6 +4862,7 @@ if st.sidebar.button("Gemini Flash 3.8에게 질문하기", width='stretch'):
                             used_model_name = model_name
                             break
                     else:
+                        mark_gemini_model_failure(model_name, r.status_code)
                         if r.status_code == 400 and ("API key not valid" in r.text or "INVALID_ARGUMENT" in r.text):
                             last_err = "등록된 API Key가 구글 정식 키가 아닙니다. Google AI Studio(aistudio.google.com)에서 발급받은 정식 키를 'Gemini API Key 변경'에 입력해 주세요."
                         elif r.status_code == 429:
