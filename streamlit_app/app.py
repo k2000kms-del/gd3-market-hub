@@ -6047,20 +6047,21 @@ with col_left:
 with col_left:
     # ── [줄바꿈 방지 CSS] 타이틀 글꼴 일치 및 라디오 가로 1줄 강제 고정 ──
     st.markdown("""<style>
-    div[data-testid="column"] h5 {
+    div[data-testid="column"] h5, div[data-testid="stColumn"] h5 {
         margin: 0 !important;
         padding-top: 3px !important;
         white-space: nowrap !important;
     }
-    div[data-testid="column"] div[role="radiogroup"] {
+    div[data-testid="column"] div[role="radiogroup"], div[data-testid="stColumn"] div[role="radiogroup"] {
         flex-wrap: nowrap !important;
         gap: 4px !important;
     }
-    div[data-testid="column"] div[role="radiogroup"] label {
+    div[data-testid="column"] div[role="radiogroup"] label, div[data-testid="stColumn"] div[role="radiogroup"] label {
         margin-right: 0px !important;
         padding-right: 1px !important;
+        white-space: nowrap !important;
     }
-    div[data-testid="column"] div[role="radiogroup"] label span p {
+    div[data-testid="column"] div[role="radiogroup"] label span p, div[data-testid="stColumn"] div[role="radiogroup"] label span p {
         font-size: 11.5px !important;
         white-space: nowrap !important;
     }
@@ -6088,7 +6089,7 @@ with col_left:
     elif "1분봉" in str(st.session_state.get('p5_view_mode', '')):
         st.session_state['p5_view_mode'] = "📈 지수선"
     # 2행: 뷰 모드 라디오 + 같은 줄 오른쪽에 나스닥100 선물 오버레이 체크박스
-    c_p5_view, c_p5_nq = st.columns([0.45, 0.55], vertical_alignment="center")
+    c_p5_view, c_p5_nq = st.columns([0.52, 0.48], vertical_alignment="center")
     with c_p5_view:
         p5_view = st.radio(
             "뷰 모드", 
