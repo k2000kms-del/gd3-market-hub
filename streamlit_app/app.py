@@ -3048,6 +3048,63 @@ def fetch_live_stock_listing():
     return pd.DataFrame()
 
 
+@st.cache_data(ttl=30)
+def fetch_nasdaq100_futures_realtime():
+    """나스닥100 선물(CME NQ, 거의 24시간 운영) 실시간 시세 조회.
+    - 1순위: TradingView scanner (CME_MINI:NQ1! — 전일 정산가 대비 등락률 일관)
+    - 2순위: Yahoo Finance chart meta (NQ=F — FDR과 동일 소스)
+    반환: {'price': float, 'prev_close': float, 'chg': float, 'source': str} 또는 {}
+    """
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'
+    }
+    # 1순위: TradingView scanner
+    try:
+        r = requests.get(
+            'https://scanner.tradingview.com/symbol?symbol=CME_MINI%3ANQ1%21&fields=close,change,change_abs',
+            headers=headers, timeout=2.5
+        )
+        if r.status_code == 200:
+            d = r.json()
+            price = float(d.get('close') or 0)
+            chg = float(d.get('change') or 0)
+            chg_abs = float(d.get('change_abs') or 0)
+            if price > 0:
+                return {
+                    'price': price,
+                    'prev_close': round(price - chg_abs, 2),
+                    'chg': chg,
+                    'source': 'TradingView',
+                }
+    except Exception:
+        pass
+    # 2순위: Yahoo Finance chart meta
+    for host in ('query1', 'query2'):
+        try:
+            r = requests.get(
+                f'https://{host}.finance.yahoo.com/v8/finance/chart/NQ=F',
+                params={'interval': '1m', 'range': '1d'},
+                headers=headers, timeout=2.5
+            )
+            if r.status_code == 200:
+                res = ((r.json().get('chart') or {}).get('result') or [])
+                if res:
+                    meta = res[0].get('meta') or {}
+                    price = float(meta.get('regularMarketPrice') or 0)
+                    prev = float(meta.get('previousClose') or meta.get('chartPreviousClose') or 0)
+                    if price > 0:
+                        chg = ((price - prev) / prev * 100.0) if prev > 0 else 0.0
+                        return {
+                            'price': price,
+                            'prev_close': prev,
+                            'chg': chg,
+                            'source': 'Yahoo',
+                        }
+        except Exception:
+            continue
+    return {}
+
+
 @st.cache_data(ttl=120)  # 120초 캐시 — 지수/환율은 실시간 모니터링에 중요 (병렬 호출로 부하 없음)
 def fetch_live_indices():
     """코스피/코스닥/환율/나스닥 최근 데이터 조회.
@@ -3084,6 +3141,12 @@ def fetch_live_indices():
         pass
 
     if fdr_ok:
+        # FDR NQ=F 누락/타임아웃 시 실시간 시세로 보완
+        if fdr_results.get('NQ=F', pd.DataFrame()).empty:
+            nq_rt = fetch_nasdaq100_futures_realtime()
+            if nq_rt:
+                fdr_results['NQ=F'] = pd.DataFrame([{'Close': nq_rt['price'], 'Change': nq_rt['chg']}])
+        result = fdr_results
         return result
 
     # 2순위: 네이버 실시간 API 폴백
@@ -3118,6 +3181,13 @@ def fetch_live_indices():
             price = float(d.get('basePrice', 0))
             chg = float(d.get('changePrice', 0))
             result['USD/KRW'] = pd.DataFrame([{'Close': price, 'Change': chg}])
+    except Exception:
+        pass
+    # 나스닥100 선물 폴백 (네이버 국내 API 미제공 — TradingView/Yahoo 직접 조회)
+    try:
+        nq_rt = fetch_nasdaq100_futures_realtime()
+        if nq_rt:
+            result['NQ=F'] = pd.DataFrame([{'Close': nq_rt['price'], 'Change': nq_rt['chg']}])
     except Exception:
         pass
     return result
@@ -4064,7 +4134,23 @@ if df_m is not None and not df_m.empty:
                         df_summary.at[idx, '지수'] = f"{close_val:,.2f}"
                         df_summary.at[idx, '등락률'] = f"{chg_val:+.2f}%"
                         df_summary.at[idx, '추이'] = '▲' if chg_val > 0 else ('▼' if chg_val < 0 else '-')
-                
+
+                # ── 나스닥100 선물 실시간 반영 (CME NQ — 장중·야간 구분 없이 30초 캐시) ──
+                # 코스피/코스닥(네이버 30초 캐시)과 동일한 주기로 갱신하고, FDR/폴백 실패 시에도 '-'로 남지 않게 함
+                try:
+                    nq_rt = fetch_nasdaq100_futures_realtime()
+                    if nq_rt:
+                        for idx, row in df_summary.iterrows():
+                            name = str(row['종목/종류'])
+                            if '나스닥' in name or 'US Tech' in name or 'NQ=F' in name:
+                                close_val = nq_rt['price']
+                                chg_val = nq_rt['chg']
+                                df_summary.at[idx, '지수'] = f"{close_val:,.2f}"
+                                df_summary.at[idx, '등락률'] = f"{chg_val:+.2f}%"
+                                df_summary.at[idx, '추이'] = '▲' if chg_val > 0 else ('▼' if chg_val < 0 else '-')
+                except Exception:
+                    pass
+
                 # ── 실시간 수급 현황 df_summary 반영 ──
                 # _format_sup / _clean_sup → 모듈 전역 함수로 이동됨 (중복 정의 제거)
 
