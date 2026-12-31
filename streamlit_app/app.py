@@ -3105,6 +3105,42 @@ def fetch_nasdaq100_futures_realtime():
     return {}
 
 
+@st.cache_data(ttl=30)
+def fetch_nasdaq100_futures_intraday(range_key: str = '1D'):
+    """CME 나스닥100 선물(CNBC @ND.1) 장중 분봉 조회 (KST 기준).
+    - range_key='1D': 최근 48시간 1분봉 (당일 정규장 정밀 오버레이)
+    - range_key='5D': 최근 5거래일 5분봉 (휴장·주말로 48시간 밖인 날짜 폴백)
+    반환: DataFrame [Datetime(KST), Close] 또는 빈 DataFrame
+    """
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36',
+        'Referer': 'https://www.cnbc.com/',
+    }
+    try:
+        r = requests.get(
+            f'https://ts-api.cnbc.com/harmony/app/charts/{range_key}.json',
+            params={'symbol': '@ND.1'}, headers=headers, timeout=2.5
+        )
+        if r.status_code == 200:
+            bars = ((r.json().get('barData') or {}).get('priceBars') or [])
+            if bars:
+                df_raw = pd.DataFrame(bars)
+                if 'tradeTimeinMills' in df_raw.columns and 'close' in df_raw.columns:
+                    ms = pd.to_numeric(df_raw['tradeTimeinMills'], errors='coerce')
+                    cl = pd.to_numeric(df_raw['close'], errors='coerce')
+                    mask = ms.notna() & cl.notna() & (cl > 0) & (ms > 0)
+                    if mask.any():
+                        dt_kst = pd.to_datetime(ms[mask], unit='ms', utc=True).dt.tz_convert('Asia/Seoul').dt.tz_localize(None)
+                        df_nq = pd.DataFrame({
+                            'Datetime': dt_kst.values,
+                            'Close': cl[mask].astype(float).values,
+                        })
+                        return df_nq.sort_values('Datetime').drop_duplicates(subset=['Datetime'], keep='last').reset_index(drop=True)
+    except Exception as e:
+        print(f"DEBUG: fetch_nasdaq100_futures_intraday({range_key}) error: {redact_secrets(e)}")
+    return pd.DataFrame()
+
+
 @st.cache_data(ttl=120)  # 120초 캐시 — 지수/환율은 실시간 모니터링에 중요 (병렬 호출로 부하 없음)
 def fetch_live_indices():
     """코스피/코스닥/환율/나스닥 최근 데이터 조회.
@@ -6059,6 +6095,16 @@ with col_left:
         key="p5_view_mode"
     )
 
+    # 3행: 나스닥100 선물 동조 비교 오버레이 토글 (지수선/듀얼 모드에서만 노출)
+    p5_nq_overlay = False
+    if any(k in str(p5_view) for k in ["듀얼", "지수선"]):
+        p5_nq_overlay = st.checkbox(
+            "🌎 나스닥100 선물 동조 비교",
+            value=True,
+            key="p5_nq_overlay",
+            help="지수선 위에 나스닥100 선물(CME NQ)을 09:00 시초가 기준 수익률로 겹쳐 표시합니다."
+        )
+
     target_market = '코스피' if '코스피' in market_tab else '코스닥'
     target_mkt_code = 'KOSPI' if target_market == '코스피' else 'KOSDAQ'
 
@@ -6248,6 +6294,28 @@ with col_left:
 
         df_line = df_line.reset_index()
 
+    # ── 2-1. 나스닥100 선물 장중 분봉 (지수선 오버레이용, KST 기준) ──
+    df_nq = pd.DataFrame()
+    if p5_nq_overlay:
+        try:
+            def _filter_nq_session(df_src):
+                if df_src is None or df_src.empty:
+                    return pd.DataFrame()
+                _tmp = df_src.copy()
+                _hm = _tmp['Datetime'].dt.strftime('%H:%M')
+                _ds = _tmp['Datetime'].dt.strftime('%Y%m%d')
+                _sel = _tmp[(_ds == today_date_str) & (_hm >= '09:00') & (_hm <= '15:30')]
+                return _sel.sort_values('Datetime').drop_duplicates(subset=['Datetime'], keep='last').reset_index(drop=True)
+
+            df_nq = _filter_nq_session(fetch_nasdaq100_futures_intraday('1D'))
+            if len(df_nq) < 2:
+                df_nq_5d = _filter_nq_session(fetch_nasdaq100_futures_intraday('5D'))
+                if len(df_nq_5d) >= 2:
+                    df_nq = df_nq_5d
+        except Exception as _nq_err:
+            print(f"DEBUG: NQ intraday overlay error: {redact_secrets(_nq_err)}")
+            df_nq = pd.DataFrame()
+
     # ── 3. 선택된 모드에 따른 차트 렌더링 ──
     if "듀얼" in str(p5_view):
         fig_p5 = make_subplots(
@@ -6287,6 +6355,40 @@ with col_left:
                 line_color=idx_color, line_width=1.0, opacity=0.6,
                 row=1, col=1
             )
+
+            # 나스닥100 선물 오버레이: 09:00 시초가 기준 수익률(%)로 정렬해 지수선과 동조 비교
+            if p5_nq_overlay and not df_nq.empty:
+                nq_base = float(df_nq['Close'].iloc[0])
+                nq_last = float(df_nq['Close'].iloc[-1])
+                nq_chg_pct = (nq_last / nq_base - 1.0) * 100.0 if nq_base > 0 else 0.0
+                nq_pct_series = (df_nq['Close'] / nq_base - 1.0) * 100.0
+                nq_cd = df_nq[['Close']].copy()
+                nq_cd['Pct'] = nq_pct_series.values
+                fig_p5.add_trace(go.Scatter(
+                    x=df_nq['Datetime'],
+                    y=df_nq['Close'] / nq_base * first_open,
+                    name='나스닥100 선물',
+                    mode='lines',
+                    connectgaps=True,
+                    line=dict(color='#ffb347', width=2.0, shape='spline', smoothing=0.8),
+                    customdata=nq_cd.values,
+                    hovertemplate='<b>나스닥100 선물</b>: %{customdata[0]:,.2f}p (%{customdata[1]:+.2f}%)<extra></extra>',
+                    showlegend=False
+                ), row=1, col=1)
+                fig_p5.add_annotation(
+                    text=f"🌎 나스닥100 선물 {nq_last:,.2f} ({nq_chg_pct:+.2f}%) · 09:00=0% 정렬",
+                    x=0.01, y=0.98, xref='x domain', yref='y domain',
+                    xanchor='left', yanchor='top', showarrow=False,
+                    font=dict(color='#ffb347', size=10.5),
+                    bgcolor='rgba(0,0,0,0.35)', borderpad=2
+                )
+            elif p5_nq_overlay:
+                fig_p5.add_annotation(
+                    text='🌎 나스닥100 선물 데이터 수신 중...',
+                    x=0.01, y=0.98, xref='x domain', yref='y domain',
+                    xanchor='left', yanchor='top', showarrow=False,
+                    font=dict(color='#888', size=10)
+                )
 
             fig_p5.update_yaxes(title_text='지수', row=1, col=1, tickformat=',.1f', showgrid=True, gridcolor='rgba(255,255,255,0.08)', fixedrange=True)
         else:
@@ -6379,6 +6481,40 @@ with col_left:
             fig_p5.add_hline(
                 y=last_close, line_dash='dash', line_color=idx_color, line_width=1.0, opacity=0.6
             )
+
+            # 나스닥100 선물 오버레이: 09:00 시초가 기준 수익률(%)로 정렬해 지수선과 동조 비교
+            if p5_nq_overlay and not df_nq.empty:
+                nq_base = float(df_nq['Close'].iloc[0])
+                nq_last = float(df_nq['Close'].iloc[-1])
+                nq_chg_pct = (nq_last / nq_base - 1.0) * 100.0 if nq_base > 0 else 0.0
+                nq_pct_series = (df_nq['Close'] / nq_base - 1.0) * 100.0
+                nq_cd = df_nq[['Close']].copy()
+                nq_cd['Pct'] = nq_pct_series.values
+                fig_p5.add_trace(go.Scatter(
+                    x=df_nq['Datetime'],
+                    y=df_nq['Close'] / nq_base * first_open,
+                    name='나스닥100 선물',
+                    mode='lines',
+                    connectgaps=True,
+                    line=dict(color='#ffb347', width=2.2, shape='spline', smoothing=0.8),
+                    customdata=nq_cd.values,
+                    hovertemplate='<b>나스닥100 선물</b>: %{customdata[0]:,.2f}p (%{customdata[1]:+.2f}%)<extra></extra>',
+                    showlegend=False
+                ))
+                fig_p5.add_annotation(
+                    text=f"🌎 나스닥100 선물 {nq_last:,.2f} ({nq_chg_pct:+.2f}%) · 09:00=0% 정렬",
+                    x=0.01, y=0.98, xref='x domain', yref='y domain',
+                    xanchor='left', yanchor='top', showarrow=False,
+                    font=dict(color='#ffb347', size=10.5),
+                    bgcolor='rgba(0,0,0,0.35)', borderpad=2
+                )
+            elif p5_nq_overlay:
+                fig_p5.add_annotation(
+                    text='🌎 나스닥100 선물 데이터 수신 중...',
+                    x=0.01, y=0.98, xref='x domain', yref='y domain',
+                    xanchor='left', yanchor='top', showarrow=False,
+                    font=dict(color='#888', size=10)
+                )
         fig_p5.update_layout(
             height=450,
             template='plotly_dark',
