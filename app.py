@@ -6087,23 +6087,26 @@ with col_left:
         st.session_state['p5_view_mode'] = "⚡ 듀얼"
     elif "1분봉" in str(st.session_state.get('p5_view_mode', '')):
         st.session_state['p5_view_mode'] = "📈 지수선"
-    p5_view = st.radio(
-        "뷰 모드", 
-        ["⚡ 듀얼", "📈 지수선", "📊 수급선"], 
-        horizontal=True, 
-        label_visibility="collapsed", 
-        key="p5_view_mode"
-    )
-
-    # 3행: 나스닥100 선물 동조 비교 오버레이 토글 (지수선/듀얼 모드에서만 노출)
-    p5_nq_overlay = False
-    if any(k in str(p5_view) for k in ["듀얼", "지수선"]):
-        p5_nq_overlay = st.checkbox(
-            "🌎 나스닥100 선물 동조 비교",
-            value=True,
-            key="p5_nq_overlay",
-            help="지수선 위에 나스닥100 선물(CME NQ)을 09:00 시초가 기준 수익률로 겹쳐 표시합니다."
+    # 2행: 뷰 모드 라디오 + 같은 줄 오른쪽에 나스닥100 선물 오버레이 체크박스
+    c_p5_view, c_p5_nq = st.columns([0.45, 0.55], vertical_alignment="center")
+    with c_p5_view:
+        p5_view = st.radio(
+            "뷰 모드", 
+            ["⚡ 듀얼", "📈 지수선", "📊 수급선"], 
+            horizontal=True, 
+            label_visibility="collapsed", 
+            key="p5_view_mode"
         )
+
+    p5_nq_overlay = False
+    with c_p5_nq:
+        if any(k in str(p5_view) for k in ["듀얼", "지수선"]):
+            p5_nq_overlay = st.checkbox(
+                "🌎 나스닥100 선물",
+                value=True,
+                key="p5_nq_overlay",
+                help="지수선 위에 나스닥100 선물(CME NQ)을 09:00 시초가 기준 수익률로 겹쳐 표시합니다."
+            )
 
     target_market = '코스피' if '코스피' in market_tab else '코스닥'
     target_mkt_code = 'KOSPI' if target_market == '코스피' else 'KOSDAQ'
