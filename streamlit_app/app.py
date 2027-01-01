@@ -942,12 +942,15 @@ def get_local_fallback_commentary(code="", name="", t_score_adj=50.0, s_score=50
     strat = "3. <strong>매매 대응 전략</strong>: "
     if _t >= 70:
         strat += f"강력한 매수 모멘텀이 포착되었습니다. 1차 목표가는 <b>{_rhigh:,.0f}원</b>이며, 손절 기준선은 <b>{_stop:,.0f}원</b>으로 설정하여 분할 접근을 권장합니다."
+        _fb_summary = f"{target_name}은(는) 퀀트 매수 {_t:.1f}점으로 매수 모멘텀이 강하지만, 1차 목표 {_rhigh:,.0f}원·손절 {_stop:,.0f}원 기준 분할 접근이 유효합니다."
     elif _s >= 60:
         strat += f"매도 압력이 높아지고 있습니다. 손절/수익보전 기준선(<b>{_stop:,.0f}원</b>) 이탈 시 비중 축소 대응이 유효합니다."
+        _fb_summary = f"{target_name}은(는) 매도 압력({_s:.1f}점)이 높아 손절선 {_stop:,.0f}원 이탈 시 비중 축소가 필요한 구간입니다."
     else:
         strat += f"1차 목표가 <b>{_rhigh:,.0f}원</b>, 지지선 <b>{_stop:,.0f}원</b>을 기준으로 단기 관망 및 기존 포지션 홀딩을 권장합니다."
+        _fb_summary = f"{target_name}은(는) 현재가 {_cur:,.0f}원({_c:+.2f}%)으로 방향성이 중립이며, 1차 목표 {_rhigh:,.0f}원·지지 {_stop:,.0f}원 사이에서 관망이 유효합니다."
 
-    return f"{summary}\n{tech}\n{strat}"
+    return f"[요약] {_fb_summary}<br>{summary}\n{tech}\n{strat}"
 
 
 def fetch_remote_portfolio():
@@ -1373,7 +1376,8 @@ def get_gemini_commentary(code="", name="", t_score=50.0, t_score_adj=50.0, s_sc
 
     system_instruction = (
         "너는 대한민국 최고의 주식 퀀트 투자 전문가야. 모든 답변은 100% 명확하고 품격 있는 '한국어'로만 작성해.\n"
-        "반드시 아래의 [1, 2, 3 단계] 목차 형식을 엄격히 준수하여 풍부하고 구체적인 분석을 작성해줘:\n\n"
+        "반드시 아래의 [요약 + 1, 2, 3 단계] 목차 형식을 엄격히 준수하여 풍부하고 구체적인 분석을 작성해줘:\n\n"
+        "[요약] 핵심 결론 1문장 (60~100자 내외, 매수/매도 지시·면책 문구 금지, <strong> 태그 없이)<br>\n"
         "1. <strong>현재 상황 요약</strong>: 현재 주가 흐름, 수급 특징, 보유 평단가 대비 손익 상태를 종합 요약.<br>\n"
         "2. <strong>기술적 차트 분석</strong>: RSI(과매도/과매수), MACD 골든/데드크로스, 볼린저 밴드 상하한선 및 지지/저항 가격을 구체적 숫자로 분석.<br>\n"
         "3. <strong>매매 대응 전략</strong>: 보유/추가매수/익절/손절 여부와 구체적인 1차 목표가 및 손절선 가격 명시.<br>\n\n"
@@ -1402,7 +1406,7 @@ def get_gemini_commentary(code="", name="", t_score=50.0, t_score_adj=50.0, s_sc
     if recent_news:
         prompt += f"- 최근 주요 뉴스: {recent_news}\n"
 
-    prompt += "\n위 데이터를 종합하여 [1. 현재 상황 요약], [2. 기술적 차트 분석], [3. 매매 대응 전략] 3단계를 한국어로 자세히 작성해줘."
+    prompt += "\n위 데이터를 종합하여 맨 앞에 [요약] 핵심 결론 1문장을 쓰고, 이어서 [1. 현재 상황 요약], [2. 기술적 차트 분석], [3. 매매 대응 전략] 3단계를 한국어로 자세히 작성해줘."
 
     # ListModels로 최신 모델을 동적 조회 (3.8 미만 절대 사용 금지, 4.x+ 자동 유지)
     pipeline_steps = [
@@ -4981,100 +4985,8 @@ if _search_q:
                 st.query_params['sel_name'] = str(_r['Name'])
                 st.rerun()
 
-portfolio_sidebar_container = st.sidebar.container()
-
-# ── 💼 실전 포트폴리오 관리 사이드바 UI (즉시 렌더링) ──
 portfolio = load_portfolio()
 
-portfolio_sidebar_container.markdown('---')
-portfolio_sidebar_container.markdown('### 💼 실전 포트폴리오 관리')
-
-# 1. 관리할 종목 선택 드롭다운 (현재 분석 종목 및 보유 종목 즉시 선택)
-_active_sel_code = st.session_state.get('sel_code', '005930')
-_active_sel_name = st.session_state.get('sel_name', '삼성전자')
-
-_port_options = [f"🎯 현재 분석: {_active_sel_name} ({_active_sel_code})"]
-for p_c, p_i in portfolio.items():
-    opt_str = f"💼 {p_i['name']} ({p_c})"
-    if opt_str not in _port_options and p_c != _active_sel_code:
-        _port_options.append(opt_str)
-
-selected_port_target = portfolio_sidebar_container.selectbox(
-    "관리할 종목 선택",
-    options=_port_options,
-    index=0,
-    key="sb_port_target_selector"
-)
-
-# 종목 코드 및 이름 파싱
-if "(" in selected_port_target and ")" in selected_port_target:
-    _target_code = selected_port_target.split("(")[-1].replace(")", "").strip()
-    if "🎯 현재 분석: " in selected_port_target:
-        _target_name = selected_port_target.replace("🎯 현재 분석: ", "").split("(")[0].strip()
-    elif "💼 " in selected_port_target:
-        _target_name = selected_port_target.replace("💼 ", "").split("(")[0].strip()
-    else:
-        _target_name = _target_code
-else:
-    _target_code = _active_sel_code
-    _target_name = _active_sel_name
-
-_target_last_close = 0.0
-if 'df_m' in globals() and not df_m.empty and 'Code' in df_m.columns:
-    _m_match = df_m[df_m['Code'] == _target_code]
-    if not _m_match.empty:
-        _target_last_close = float(_m_match.iloc[0]['Close'])
-
-is_held = _target_code in portfolio
-held_info = portfolio.get(_target_code, {"entry_price": _target_last_close, "qty": 0.0})
-
-# 평단가 및 수량 입력란
-col_p1, col_p2 = portfolio_sidebar_container.columns(2)
-with col_p1:
-    input_price = portfolio_sidebar_container.number_input(
-        "매수 평단가 (원)", 
-        min_value=0.0, 
-        value=float(held_info.get("entry_price", _target_last_close)), 
-        step=100.0,
-        key=f"port_input_price_{_target_code}"
-    )
-with col_p2:
-    input_qty = portfolio_sidebar_container.number_input(
-        "보유 수량 (주)", 
-        min_value=0.0, 
-        value=float(held_info.get("qty", 0.0)), 
-        step=1.0,
-        key=f"port_input_qty_{_target_code}"
-    )
-
-# 등록/수정/삭제 버튼
-col_btn1, col_btn2 = portfolio_sidebar_container.columns(2)
-with col_btn1:
-    if portfolio_sidebar_container.button("➕ 등록/수정", width='stretch', key=f"btn_port_save_{_target_code}"):
-        if input_price > 0 and input_qty > 0:
-            portfolio[_target_code] = {
-                "name": _target_name,
-                "entry_price": float(input_price),
-                "qty": float(input_qty),
-                "stop_loss": round(float(input_price) * 0.97, 0)
-            }
-            save_portfolio(portfolio)
-            st.session_state[f"port_input_price_{_target_code}"] = float(input_price)
-            st.session_state[f"port_input_qty_{_target_code}"] = float(input_qty)
-            st.toast(f"💼 {_target_name} ({input_qty:.0f}주) 저장 완료!", icon="✅")
-            st.rerun()
-        else:
-            portfolio_sidebar_container.warning("가격과 수량을 입력해주세요.")
-with col_btn2:
-    if is_held:
-        if portfolio_sidebar_container.button("🗑️ 삭제", width='stretch', key=f"btn_port_del_{_target_code}"):
-            del portfolio[_target_code]
-            save_portfolio(portfolio)
-            st.session_state.pop(f"port_input_price_{_target_code}", None)
-            st.session_state.pop(f"port_input_qty_{_target_code}", None)
-            st.rerun()
-    else:
-        portfolio_sidebar_container.button("🗑️ 삭제", width='stretch', disabled=True, key=f"btn_port_del_dis_{_target_code}")
 st.sidebar.markdown('---')
 st.sidebar.markdown('### 🤖 Gemini 최신 모델(3.8+) 실시간 투자 & 헬프 어드바이저')
 st.sidebar.caption('대시보드 질문뿐만 아니라 **"현재 종목을 사야 할지, 팔아야 할지, 목표가는 얼마인지"** 실시간으로 자유롭게 질문하세요.')
@@ -7161,31 +7073,95 @@ def render_gemini_commentary(params):
     ai_comment_escaped = ai_comment_cleaned.replace('\n', '<br/>')
     ai_comment_escaped = re.sub(r'(<br\s*/?>\s*){2,}', '<br/>', ai_comment_escaped)
 
-    ai_label_text = "🤖 AI 퀀트 리서치 조언 (실시간 분석)"
+    # ── AI 응답을 [요약] + 3단계 상세(① 현재 상황 ② 차트 분석 ③ 대응 전략)로 구조화 ──
+    _ai_work = ai_comment_escaped.strip()
+    _summary_html = ""
+    _m_sum = re.search(r'(?:^|<br\s*/?>)\s*(?:\[?요약\]?|📌\s*요약|0\s*[.)])\s*[:：]?\s*(.*?)(?=<br\s*/?>|$)', _ai_work, flags=re.S)
+    if _m_sum and _m_sum.group(1).strip():
+        _summary_html = _m_sum.group(1).strip()
+        _ai_work = (_ai_work[:_m_sum.start()] + _ai_work[_m_sum.end():]).strip()
+
+    _sec_re = re.compile(r'(?:^|<br\s*/?>)\s*([123])\s*[.)]\s*(?:<strong>)?\s*([^:<]{1,24}?)\s*(?:</strong>)?\s*[:：]\s*', flags=re.S)
+    _matches = list(_sec_re.finditer(_ai_work))
+    _sections = []
+    if _matches:
+        _default_titles = {'1': '현재 상황 요약', '2': '기술적 차트 분석', '3': '매매 대응 전략'}
+        for _i, _m in enumerate(_matches):
+            _end_pos = _matches[_i + 1].start() if _i + 1 < len(_matches) else len(_ai_work)
+            _body = _ai_work[_m.end():_end_pos].strip()
+            _body = re.sub(r'(?:<br\s*/?>\s*)+$', '', _body).strip()
+            _title = re.sub(r'<[^>]+>', '', _m.group(2)).strip() or _default_titles.get(_m.group(1), '')
+            if _body:
+                _sections.append((_m.group(1), _title, _body))
+        _pre = _ai_work[:_matches[0].start()].strip()
+        if _pre and not _summary_html:
+            _summary_html = re.sub(r'<[^>]+>', '', _pre).strip()
+    if not _summary_html:
+        _first_src = _sections[0][2] if _sections else _ai_work
+        _plain_first = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', ' ', _first_src)).strip()
+        _sent = re.split(r'(?<=[.!?])\s+', _plain_first)
+        _summary_html = ((_sent[0] if _sent else _plain_first) or f"{_name} AI 분석 결과")[:140]
+    if len(_summary_html) > 200:
+        _summary_html = _summary_html[:197].rstrip() + '…'
+
+    ai_label_text = "🤖 AI 퀀트 리서치 조언"
     ai_label_border = "#ff922b"
 
-    # ── [단 1개의 통 container(border=True) 내부에 전체 퀀트 매매 의견 카드 렌더링] ──
+    # ── [단 1개의 통 container(border=True) 내부에 요약 + 상세 구조화 카드 렌더링] ──
     with st.container(border=True):
         # 1. 상황별 맞춤 로드맵 위젯 (손실방어 / 분할익절 / 1-2-3 매수)
         if params.get('split_strategy_html'):
             st.markdown(params['split_strategy_html'].strip(), unsafe_allow_html=True)
-        
+
         # 2. AI 분석 라벨 & 버튼
         col_label, col_btn = st.columns([6.5, 3.5])
         with col_label:
-            st.markdown(f"""<div style="padding-top: 4px;"><strong style="color: {ai_label_border}; font-size: 14px; font-family: 'malgun gothic', sans-serif;">{ai_label_text}:</strong></div>""", unsafe_allow_html=True)
+            st.markdown(
+                "<div style='padding-top:4px; display:flex; align-items:center; gap:6px; flex-wrap:wrap;'>"
+                f"<strong style='color:{ai_label_border}; font-size:14px; font-family:malgun gothic, sans-serif;'>{ai_label_text}</strong>"
+                "<span style='font-size:10.5px; color:#ffcf99; background:rgba(255,146,43,0.14); border:1px solid rgba(255,146,43,0.4); border-radius:8px; padding:1px 7px;'>요약 · 상세</span>"
+                "</div>", unsafe_allow_html=True
+            )
         with col_btn:
             if st.button("🔄 AI 분석 다시 받기", key=f"btn_refresh_gemini_{_code}", width='stretch'):
                 st.session_state[f"force_refresh_gemini_{_code}"] = True
                 st.rerun(scope="fragment")
 
-        # 3. 하단 행: 조언 코멘터리 박스
-        body_html = f"""<div style="margin-top: 8px;">
-    <div style="background-color: rgba(255, 255, 255, 0.03); padding: 14px; border-radius: 6px; border-left: 4px solid {ai_label_border}; font-size: 13px; line-height: 1.5; color: #eee; font-family: 'malgun gothic', sans-serif;">
-        {ai_comment_escaped}
-    </div>
-</div>"""
-        st.markdown(re.sub(r'\s+', ' ', body_html.replace('\n', ' ')).strip(), unsafe_allow_html=True)
+        # 3. 요약 박스
+        _summary_clean = re.sub(r'\s+', ' ', _summary_html).strip()
+        _summary_box = (
+            "<div style='margin-top:8px; background:rgba(255,146,43,0.10); border:1px solid rgba(255,146,43,0.45); border-radius:6px; padding:10px 12px; font-family:malgun gothic, sans-serif;'>"
+            "<div style='font-size:11px; font-weight:bold; color:#ffb347; margin-bottom:3px;'>📌 요약</div>"
+            f"<div style='font-size:13px; line-height:1.5; color:#f8fafc; font-weight:600;'>{_summary_clean}</div>"
+            "</div>"
+        )
+        st.markdown(_summary_box, unsafe_allow_html=True)
+
+        # 4. 상세 박스 (3단계 구조화, 형식이 다르면 원문 그대로 표시)
+        if _sections:
+            _sec_html = ""
+            for _num, _title, _body in _sections:
+                _body_clean = re.sub(r'\s+', ' ', _body).strip()
+                _t_clean = re.sub(r'\s+', ' ', _title).strip()
+                _sec_html += (
+                    "<div style='background:rgba(255,255,255,0.03); border-left:3px solid #ff922b; border-radius:6px; padding:8px 12px; margin-bottom:6px; font-family:malgun gothic, sans-serif;'>"
+                    f"<div style='font-size:11.5px; font-weight:bold; color:#ffb347; margin-bottom:2px;'>{_num}. {_t_clean}</div>"
+                    f"<div style='font-size:12.5px; line-height:1.55; color:#e5e7eb;'>{_body_clean}</div>"
+                    "</div>"
+                )
+            _detail_html = (
+                "<div style='margin-top:8px;'>"
+                "<div style='font-size:11px; font-weight:bold; color:#94a3b8; margin:0 0 4px 2px;'>🔎 상세 분석</div>"
+                f"{_sec_html}</div>"
+            )
+        else:
+            _detail_html = (
+                "<div style='margin-top:8px;'>"
+                "<div style='font-size:11px; font-weight:bold; color:#94a3b8; margin:0 0 4px 2px;'>🔎 상세 분석</div>"
+                "<div style='background-color:rgba(255,255,255,0.03); padding:12px 14px; border-radius:6px; border-left:4px solid #ff922b; font-size:12.5px; line-height:1.55; color:#e5e7eb; font-family:malgun gothic, sans-serif;'>"
+                f"{ai_comment_escaped}</div></div>"
+            )
+        st.markdown(_detail_html, unsafe_allow_html=True)
 
 
 # ── 종목 일봉 차트 (선택 시 표시) ─────────────────────────────
@@ -8286,65 +8262,114 @@ def render_stock_analysis_section(code_disp, df_m, df_all, kis_key, kis_sec, vol
                 except Exception as _b_err:
                     pass
 
-                # ── 🔄 [실전 주도주 교체 매매(리밸런싱) 매력도 진단] (우측 시장 에너지 진단 바로 아래) ──
+                # ── 🔄 [실전 주도주 교체 매매(리밸런싱) 매력도 진단] (100% 동적 계산 · 하드코딩 제거) ──
                 try:
-                    _top_q_name, _top_q_code, _top_q_score, _top_q_chg = "우리금융지주", "316140", 98.0, "+3.69%"
-                    if df_q is not None and not df_q.empty:
-                        _top_q_name = str(df_q.iloc[0].get('Name', _top_q_name))
-                        _top_q_code = str(df_q.iloc[0].get('Code', _top_q_code)).split('.')[0].zfill(6)
-                        _top_q_score = float(df_q.iloc[0].get('Calibrated_Score', df_q.iloc[0].get('Total_Score', 98.0)))
-                        if df_m is not None and not df_m.empty and 'Code' in df_m.columns:
-                            _top_m = df_m[df_m['Code'].astype(str).str.zfill(6) == _top_q_code]
-                            if not _top_m.empty:
-                                _cr = float(_top_m.iloc[0].get('ChagesRatio', 0.0))
-                                _top_q_chg = f"{_cr:+.2f}%"
-
                     _eval_code = str(code_disp).strip().zfill(6)
                     _eval_name = name_disp
                     _is_in_port = _eval_code in portfolio
-                    _eval_entry = portfolio[_eval_code]['entry_price'] if _is_in_port else last_close
+                    _eval_entry = float(portfolio[_eval_code].get('entry_price', 0) or 0) if _is_in_port else 0.0
 
-                    _cur_score = 45.0
-                    if df_q is not None and not df_q.empty:
-                        _cur_m = df_q[df_q['Code'].astype(str).str.split('.').str[0].str.zfill(6) == _eval_code]
-                        if not _cur_m.empty:
-                            _cur_score = float(_cur_m.iloc[0].get('Calibrated_Score', _cur_m.iloc[0].get('Total_Score', 45.0)))
+                    # 1) 퀀트 유니버스 구성: ETF 제외 + df_m 등락률/거래대금 결합 + 양매도(Bull Trap) 페널티 반영
+                    _rebal_uni = pd.DataFrame()
+                    if df_q_filtered is not None and not df_q_filtered.empty and 'Total_Score' in df_q_filtered.columns:
+                        _ru = df_q_filtered.copy()
+                        _ru['Code'] = _ru['Code'].astype(str).str.split('.').str[0].str.zfill(6)
+                        _ru['Total_Score'] = pd.to_numeric(_ru.get('Total_Score', 0), errors='coerce').fillna(0)
+                        if 'Total_Score_Adj' in _ru.columns:
+                            _ru['Total_Score_Adj'] = pd.to_numeric(_ru['Total_Score_Adj'], errors='coerce').fillna(_ru['Total_Score'])
+                        else:
+                            _ru['Total_Score_Adj'] = _ru['Total_Score']
 
-                    _score_diff = _top_q_score - _cur_score
-                    _ret_str = ""
-                    if _is_in_port and _eval_entry > 0:
-                        _ret = ((last_close - _eval_entry) / _eval_entry) * 100.0
-                        _ret_str = f" (보유 손익: {_ret:+.1f}%)"
+                        _md_chg = {}
+                        _md_amt = {}
+                        if df_m is not None and not df_m.empty and 'Code' in df_m.columns:
+                            _md = df_m.drop_duplicates('Code').copy()
+                            _md['_c6'] = _md['Code'].astype(str).str.split('.').str[0].str.zfill(6)
+                            if 'ChagesRatio' in _md.columns:
+                                _md_chg = dict(zip(_md['_c6'], pd.to_numeric(_md['ChagesRatio'], errors='coerce').fillna(0)))
+                            if 'Amount' in _md.columns:
+                                _md_amt = dict(zip(_md['_c6'], pd.to_numeric(_md['Amount'], errors='coerce').fillna(0)))
+                        _ru['_chg'] = pd.to_numeric(_ru['Code'].map(_md_chg), errors='coerce').fillna(0.0)
+                        _ru['_amt'] = pd.to_numeric(_ru['Code'].map(_md_amt), errors='coerce').fillna(0.0)
 
-                    if _eval_code == str(_top_q_code).zfill(6):
-                        _rebal_badge = "🛡️ 교체 불필요 (현재 1위 주도주)"
-                        _rebal_color = "#2ecc71"
-                        _rebal_desc = f"선택하신 <b>{_eval_name}</b>은(는) 오늘 퀀트 종합 1위({_top_q_score:.1f}점)로 시장 최강 주도주입니다! 교체할 필요 없이 분할 익절 및 홀딩을 유지하세요."
-                    elif _score_diff >= 15.0:
-                        _rebal_badge = f"🔥 교체 매력도: 높음 (+{_score_diff:.1f}점 격차)"
-                        _rebal_color = "#f6465d"
-                        _top_chg_col = "#ff6b6b" if "+" in _top_q_chg else "#4e9ff5"
-                        _rebal_desc = f"<b>{_eval_name}</b>({_cur_score:.1f}점{_ret_str}) 대비 오늘 시장 1위 주도주 <b style='color:#00f2fe;'>{_top_q_name}</b>({_top_q_score:.1f}점, <span style='color:{_top_chg_col}; font-weight:bold;'>{_top_q_chg}</span>)의 자금 유입 탄력도가 <b>+{_score_diff:.1f}점</b> 압도적입니다.<br><span style='color:#ffd43b; font-weight:bold;'>💡 실전 처방:</span> 무리한 추가 물타기보다, 기술적 반등 시 비중을 줄이고 1위 주도주로 교체 압축하는 것이 유리합니다."
-                    elif _score_diff >= 6.0:
-                        _rebal_badge = f"⚖️ 교체 매력도: 보통 (+{_score_diff:.1f}점)"
-                        _rebal_color = "#f39c12"
-                        _top_chg_col = "#ff6b6b" if "+" in _top_q_chg else "#4e9ff5"
-                        _rebal_desc = f"<b>{_eval_name}</b>({_cur_score:.1f}점)과 1위 주도주 <b style='color:#00f2fe;'>{_top_q_name}</b>({_top_q_score:.1f}점, <span style='color:{_top_chg_col}; font-weight:bold;'>{_top_q_chg}</span>) 간 격차는 크지 않습니다. 지지선 반등 추세를 확인하며 분할 교체를 검토하십시오."
+                        _fn_map = {}
+                        _in_map = {}
+                        if df_hd is not None and not df_hd.empty and 'Code' in df_hd.columns:
+                            _hd = df_hd.drop_duplicates('Code').copy()
+                            _hd['_c6'] = _hd['Code'].astype(str).str.split('.').str[0].str.zfill(6)
+                            if 'Foreign_Net' in _hd.columns:
+                                _fn_map = dict(zip(_hd['_c6'], pd.to_numeric(_hd['Foreign_Net'], errors='coerce').fillna(0)))
+                            if 'Institutional_Net' in _hd.columns:
+                                _in_map = dict(zip(_hd['_c6'], pd.to_numeric(_hd['Institutional_Net'], errors='coerce').fillna(0)))
+                        _ru['_fn'] = pd.to_numeric(_ru['Code'].map(_fn_map), errors='coerce').fillna(0.0)
+                        _ru['_in'] = pd.to_numeric(_ru['Code'].map(_in_map), errors='coerce').fillna(0.0)
+                        _ru['_trap'] = (_ru['_fn'] < 0) & (_ru['_in'] < 0) & (_ru['_chg'] > 1.5)
+                        _ru['_score'] = np.where(_ru['_trap'], np.maximum(30.0, _ru['Total_Score_Adj'] - 15.0), _ru['Total_Score_Adj'])
+                        _rebal_uni = _ru.sort_values(['_score', '_amt'], ascending=[False, False]).reset_index(drop=True)
+
+                    if _rebal_uni.empty:
+                        # 데이터 수집 실패 시 하드코딩 수치 대신 명확한 실패 상태 표시
+                        _rebal_html = """<div style="background: linear-gradient(135deg, rgba(30,34,45,0.95), rgba(15,18,25,0.98)); padding: 12px 14px; border-radius: 8px; border: 1px solid #64748b; margin-top: 10px; font-family: 'malgun gothic', sans-serif;">
+                            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; gap:6px; flex-wrap:wrap;">
+                                <span style="font-size:13px; font-weight:bold; color:#ffffff;">🔄 주도주 교체 매매(리밸런싱) 매력도</span>
+                                <span style="font-size:11px; font-weight:bold; color:#94a3b8; background:rgba(0,0,0,0.4); padding:2px 8px; border-radius:4px; border:1px solid #64748b;">⚠️ 데이터 수집 실패</span>
+                            </div>
+                            <div style="font-size:11px; color:#94a3b8; line-height:1.45;">
+                                퀀트 데이터(df_quant_final)를 불러오지 못해 리밸런싱 진단을 표시할 수 없습니다. 상단 <b>🔄 지금 갱신</b> 후 다시 확인해 주세요.
+                            </div>
+                        </div>"""
+                        st.markdown(re.sub(r'\s+', ' ', _rebal_html.replace('\n', ' ')).strip(), unsafe_allow_html=True)
                     else:
-                        _rebal_badge = "🛡️ 교체 불필요 (홀딩 유지)"
-                        _rebal_color = "#3498db"
-                        _rebal_desc = f"<b>{_eval_name}</b>({_cur_score:.1f}점)의 퀀트 스코어가 안정권입니다. 섣부른 잦은 교체보다는 원칙 손절선과 목표가를 지키며 홀딩하세요."
+                        _top_r = _rebal_uni.iloc[0]
+                        _top_q_name = str(_top_r.get('Name', ''))
+                        _top_q_code = str(_top_r.get('Code', '')).zfill(6)
+                        _top_q_score = float(_top_r.get('_score', 0.0))
+                        _top_q_chg_v = float(_top_r.get('_chg', 0.0))
+                        _top_q_chg = f"{_top_q_chg_v:+.2f}%"
+                        _top_chg_col = "#ff6b6b" if _top_q_chg_v > 0 else ("#4e9ff5" if _top_q_chg_v < 0 else "#94a3b8")
 
-                    r_html = f"""<div style="background: linear-gradient(135deg, rgba(30,34,45,0.95), rgba(15,18,25,0.98)); padding: 12px 14px; border-radius: 8px; border: 1px solid {_rebal_color}; margin-top: 10px; font-family: 'malgun gothic', sans-serif;">
-                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-                            <span style="font-size:13px; font-weight:bold; color:#ffffff;">🔄 주도주 교체 매매(리밸런싱) 매력도</span>
-                            <span style="font-size:11px; font-weight:bold; color:{_rebal_color}; background:rgba(0,0,0,0.4); padding:2px 8px; border-radius:4px; border:1px solid {_rebal_color};">{_rebal_badge}</span>
-                        </div>
-                        <div style="font-size:11px; color:#cbd5e1; line-height:1.45;">
-                            {_rebal_desc}
-                        </div>
-                    </div>"""
-                    st.markdown(re.sub(r'\s+', ' ', r_html.replace('\n', ' ')).strip(), unsafe_allow_html=True)
+                        _cur_rows = _rebal_uni[_rebal_uni['Code'] == _eval_code]
+                        _cur_found = not _cur_rows.empty
+                        if _eval_code == _top_q_code:
+                            _rebal_badge = "🛡️ 교체 불필요 (현재 1위 주도주)"
+                            _rebal_color = "#2ecc71"
+                            _rebal_desc = f"선택하신 <b>{_eval_name}</b>은(는) 오늘 퀀트 종합 1위(<b>{_top_q_score:.1f}점</b>, <span style='color:{_top_chg_col}; font-weight:bold;'>{_top_q_chg}</span>)로 시장 최강 주도주입니다! 교체할 필요 없이 분할 익절 및 홀딩을 유지하세요."
+                        elif not _cur_found:
+                            _rebal_badge = "ℹ️ 비교 보류 (유니버스 외)"
+                            _rebal_color = "#7c8ea6"
+                            _rebal_desc = f"<b>{_eval_name}</b>은(는) 오늘 퀀트 분석 유니버스에 포함되지 않아 교체 점수 비교가 어렵습니다. 참고로 오늘 1위 주도주는 <b style='color:#00f2fe;'>{_top_q_name}</b>({_top_q_score:.1f}점, <span style='color:{_top_chg_col}; font-weight:bold;'>{_top_q_chg}</span>)입니다."
+                        else:
+                            _cur_r = _cur_rows.iloc[0]
+                            _cur_score = float(_cur_r.get('_score', 0.0))
+                            _score_diff = _top_q_score - _cur_score
+                            _ret_str = ""
+                            _cur_px = float(current_price_for_gemini or 0.0)
+                            if _is_in_port and _eval_entry > 0 and _cur_px > 0:
+                                _ret = ((_cur_px - _eval_entry) / _eval_entry) * 100.0
+                                _ret_str = f" (보유 손익: {_ret:+.1f}%)"
+                            if _score_diff >= 15.0:
+                                _rebal_badge = f"🔥 교체 매력도: 높음 (+{_score_diff:.1f}점 격차)"
+                                _rebal_color = "#f6465d"
+                                _rebal_desc = f"<b>{_eval_name}</b>({_cur_score:.1f}점{_ret_str}) 대비 오늘 시장 1위 주도주 <b style='color:#00f2fe;'>{_top_q_name}</b>({_top_q_score:.1f}점, <span style='color:{_top_chg_col}; font-weight:bold;'>{_top_q_chg}</span>)의 자금 유입 탄력도가 <b>+{_score_diff:.1f}점</b> 압도적입니다.<br><span style='color:#ffd43b; font-weight:bold;'>💡 실전 처방:</span> 무리한 추가 물타기보다, 기술적 반등 시 비중을 줄이고 1위 주도주로 교체 압축하는 것이 유리합니다."
+                            elif _score_diff >= 6.0:
+                                _rebal_badge = f"⚖️ 교체 매력도: 보통 (+{_score_diff:.1f}점)"
+                                _rebal_color = "#f39c12"
+                                _rebal_desc = f"<b>{_eval_name}</b>({_cur_score:.1f}점{_ret_str})과 1위 주도주 <b style='color:#00f2fe;'>{_top_q_name}</b>({_top_q_score:.1f}점, <span style='color:{_top_chg_col}; font-weight:bold;'>{_top_q_chg}</span>) 간 격차는 크지 않습니다. 지지선 반등 추세를 확인하며 분할 교체를 검토하십시오."
+                            else:
+                                _rebal_badge = "🛡️ 교체 불필요 (홀딩 유지)"
+                                _rebal_color = "#3498db"
+                                _rebal_desc = f"<b>{_eval_name}</b>({_cur_score:.1f}점{_ret_str})의 퀀트 스코어가 안정권입니다. 섣부른 잦은 교체보다는 원칙 손절선과 목표가를 지키며 홀딩하세요."
+
+                        r_html = f"""<div style="background: linear-gradient(135deg, rgba(30,34,45,0.95), rgba(15,18,25,0.98)); padding: 12px 14px; border-radius: 8px; border: 1px solid {_rebal_color}; margin-top: 10px; font-family: 'malgun gothic', sans-serif;">
+                            <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:6px;">
+                                <span style="font-size:13px; font-weight:bold; color:#ffffff;">🔄 주도주 교체 매매(리밸런싱) 매력도</span>
+                                <span style="font-size:11px; font-weight:bold; color:{_rebal_color}; background:rgba(0,0,0,0.4); padding:2px 8px; border-radius:4px; border:1px solid {_rebal_color};">{_rebal_badge}</span>
+                            </div>
+                            <div style="font-size:11px; color:#cbd5e1; line-height:1.45;">
+                                {_rebal_desc}
+                            </div>
+                        </div>"""
+                        st.markdown(re.sub(r'\s+', ' ', r_html.replace('\n', ' ')).strip(), unsafe_allow_html=True)
                 except Exception as _rebal_err:
                     print(f"DEBUG: Rebal card error: {_rebal_err}")
 
