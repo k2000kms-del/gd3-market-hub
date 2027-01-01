@@ -129,6 +129,32 @@ st.set_page_config(
 # ── 🔒 접속 보안 게이트 ──────────────────────────────────────────────
 # - DASHBOARD_PASSWORD(secrets.toml 또는 환경변수)가 설정돼 있으면 비밀번호 인증 필수
 # - 미설정 시에는 로컬(localhost/127.0.0.1) 접속만 허용하고 외부 노출 접속은 차단
+# - 인증 성공 시 브라우저 쿠키(12시간)에도 서명 토큰을 저장해, 종목 클릭/새로고침으로
+#   페이지가 전체 재로딩되어 세션이 새로 시작돼도 다시 로그인하지 않도록 함
+def _gd3_auth_token(pw: str) -> str:
+    """비밀번호에서 쿠키 인증용 토큰 유도 (비밀번호 원문은 저장하지 않음)."""
+    import hashlib
+    try:
+        return hashlib.pbkdf2_hmac("sha256", str(pw or "").encode("utf-8"), b"gd3-owner-auth-v1", 60000).hex()
+    except Exception:
+        return ""
+
+def _gd3_set_auth_cookie(token: str):
+    """브라우저 쿠키에 인증 토큰 저장 (HTTPS면 Secure 적용)."""
+    if not token:
+        return
+    try:
+        import streamlit.components.v1 as _stc
+        _js = (
+            "<script>(function(){try{"
+            "var s=(location.protocol==='https:'?' Secure;':'');"
+            f"document.cookie='gd3_owner_auth={token}; path=/; max-age=43200; SameSite=Lax;'+s;"
+            "}catch(e){}})();</script>"
+        )
+        _stc.html(_js, height=0, width=0)
+    except Exception:
+        pass
+
 def _gd3_auth_gate():
     _pw = ""
     try:
@@ -161,7 +187,23 @@ def _gd3_auth_gate():
         return host in local_names
 
     if _pw:
-        if st.session_state.get("_gd3_owner_auth_ok"):
+        _expected_tok = _gd3_auth_token(_pw)
+        _cookie_ok = False
+        try:
+            _cookies = st.context.cookies
+            if _cookies and _expected_tok:
+                _got_tok = str(_cookies.get("gd3_owner_auth", "") or "").strip()
+                if _got_tok:
+                    import hmac as _hmac_cookie
+                    _cookie_ok = _hmac_cookie.compare_digest(_got_tok, _expected_tok)
+        except Exception:
+            _cookie_ok = False
+
+        if st.session_state.get("_gd3_owner_auth_ok") or _cookie_ok:
+            st.session_state["_gd3_owner_auth_ok"] = True
+            if not _cookie_ok and not st.session_state.get("_gd3_auth_cookie_written"):
+                _gd3_set_auth_cookie(_expected_tok)
+                st.session_state["_gd3_auth_cookie_written"] = True
             return
         st.markdown("## 🔒 GD3 Market Hub — 관리자 인증")
         st.caption("비밀번호가 설정되어 있습니다. 인증 후 이용해 주세요.")
@@ -170,6 +212,7 @@ def _gd3_auth_gate():
             import hmac as _hmac
             if _hmac.compare_digest(_inp.strip(), _pw):
                 st.session_state["_gd3_owner_auth_ok"] = True
+                st.session_state.pop("_gd3_auth_cookie_written", None)
                 st.rerun()
             else:
                 time.sleep(1)
