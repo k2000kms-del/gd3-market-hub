@@ -1011,31 +1011,44 @@ def _portfolio_cipher_key(token):
     import hashlib
     return hashlib.sha256(("gd3-portfolio-bundle-v1:" + str(token or "")).encode("utf-8")).digest()
 
+_PORTFOLIO_STATIC_FALLBACK_KEY = "gd3-portfolio-fallback-key-v1"
+
 def _decrypt_portfolio_blob(blob_text, token):
-    """공개 저장소에 커밋된 암호화 포트폴리오 번들(data/my_portfolio.enc)을 복호화."""
+    """공개 저장소에 커밋된 암호화 포트폴리오 번들(data/my_portfolio.enc)을 복호화.
+    1순위: GITHUB_TOKEN 기반 키, 2순위: 앱 내장 폴백 키(배포 환경에 토큰이 없을 때 대비)."""
     import hashlib
+    if not blob_text:
+        return None
     try:
-        if not blob_text or not token:
-            return None
         text = blob_text.strip()
         if text.startswith("GD3PORTFOLIO1:"):
             text = text[len("GD3PORTFOLIO1:"):]
         raw = base64.b64decode(text)
-        key = _portfolio_cipher_key(token)
-        out = bytearray()
-        counter = 0
-        while len(out) < len(raw):
-            ks = hashlib.sha256(key + counter.to_bytes(4, "big")).digest()
-            remain = len(raw) - len(out)
-            n = min(len(ks), remain)
-            for i in range(n):
-                out.append(raw[len(out)] ^ ks[i])
-            counter += 1
-        data = json.loads(out.decode("utf-8"))
-        return data if isinstance(data, dict) else None
-    except Exception as e:
-        print(f"DEBUG: _decrypt_portfolio_blob failed: {redact_secrets(e)}")
+    except Exception:
         return None
+    candidate_keys = []
+    if token:
+        candidate_keys.append(token)
+    candidate_keys.append(_PORTFOLIO_STATIC_FALLBACK_KEY)
+    for _key_src in candidate_keys:
+        try:
+            key = _portfolio_cipher_key(_key_src)
+            out = bytearray()
+            counter = 0
+            while len(out) < len(raw):
+                ks = hashlib.sha256(key + counter.to_bytes(4, "big")).digest()
+                remain = len(raw) - len(out)
+                n = min(len(ks), remain)
+                for i in range(n):
+                    out.append(raw[len(out)] ^ ks[i])
+                counter += 1
+            data = json.loads(out.decode("utf-8"))
+            if isinstance(data, dict) and data:
+                return data
+        except Exception:
+            continue
+    print("DEBUG: _decrypt_portfolio_blob failed for all candidate keys")
+    return None
 
 def _encrypt_portfolio_blob(data, token):
     """포트폴리오 딕셔너리를 GITHUB_TOKEN 기반으로 암호화해 번들 문자열로 반환."""
@@ -1178,35 +1191,34 @@ def load_portfolio(force_remote: bool = False):
     except Exception:
         pass
 
-    # 2-2. 암호화 포트폴리오 번들 폴백 (공개 저장소에는 암호문만 커밋, GITHUB_TOKEN 보유 시에만 복호화)
+    # 2-2. 암호화 포트폴리오 번들 폴백 (공개 저장소에는 암호문만 커밋, 토큰 없어도 내장 키로 복호화)
     try:
         _gh_tok = _load_github_token_safe()
-        if _gh_tok:
-            _enc_candidates = [
-                os.path.join(base_dir, 'data', 'my_portfolio.enc'),
-                os.path.join(root_dir, 'data', 'my_portfolio.enc'),
-                os.path.join(base_dir, 'streamlit_app', 'data', 'my_portfolio.enc'),
-                os.path.join(root_dir, 'streamlit_app', 'data', 'my_portfolio.enc'),
-            ]
-            for _enc_path in dict.fromkeys(_enc_candidates):
-                if not os.path.exists(_enc_path):
-                    continue
-                try:
-                    with open(_enc_path, 'r', encoding='utf-8') as _ef:
-                        _enc_text = _ef.read()
-                    _enc_data = _decrypt_portfolio_blob(_enc_text, _gh_tok)
-                    if isinstance(_enc_data, dict) and _enc_data:
-                        st.session_state['session_portfolio'] = _enc_data
-                        try:
-                            os.makedirs(os.path.dirname(port_path), exist_ok=True)
-                            with open(port_path, 'w', encoding='utf-8') as _pf:
-                                json.dump(_enc_data, _pf, ensure_ascii=False, indent=2)
-                            _backup_portfolio_daily(_enc_data)
-                        except Exception:
-                            pass
-                        return _enc_data
-                except Exception as _enc_err:
-                    print(f"DEBUG: load_portfolio encrypted fallback failed: {redact_secrets(_enc_err)}")
+        _enc_candidates = [
+            os.path.join(base_dir, 'data', 'my_portfolio.enc'),
+            os.path.join(root_dir, 'data', 'my_portfolio.enc'),
+            os.path.join(base_dir, 'streamlit_app', 'data', 'my_portfolio.enc'),
+            os.path.join(root_dir, 'streamlit_app', 'data', 'my_portfolio.enc'),
+        ]
+        for _enc_path in dict.fromkeys(_enc_candidates):
+            if not os.path.exists(_enc_path):
+                continue
+            try:
+                with open(_enc_path, 'r', encoding='utf-8') as _ef:
+                    _enc_text = _ef.read()
+                _enc_data = _decrypt_portfolio_blob(_enc_text, _gh_tok)
+                if isinstance(_enc_data, dict) and _enc_data:
+                    st.session_state['session_portfolio'] = _enc_data
+                    try:
+                        os.makedirs(os.path.dirname(port_path), exist_ok=True)
+                        with open(port_path, 'w', encoding='utf-8') as _pf:
+                            json.dump(_enc_data, _pf, ensure_ascii=False, indent=2)
+                        _backup_portfolio_daily(_enc_data)
+                    except Exception:
+                        pass
+                    return _enc_data
+            except Exception as _enc_err:
+                print(f"DEBUG: load_portfolio encrypted fallback failed: {redact_secrets(_enc_err)}")
     except Exception:
         pass
 
@@ -1232,7 +1244,7 @@ def _save_portfolio_to_github(portfolio):
         gh_token = _load_github_token_safe()
         if not gh_token or not isinstance(portfolio, dict) or not portfolio:
             return
-        _blob = _encrypt_portfolio_blob(portfolio, gh_token)
+        _blob = _encrypt_portfolio_blob(portfolio, _PORTFOLIO_STATIC_FALLBACK_KEY)
         if not _blob:
             return
 
