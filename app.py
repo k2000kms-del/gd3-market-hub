@@ -184,8 +184,38 @@ def _gd3_auth_gate():
 _gd3_auth_gate()
 
 # ── 📌 GD3 공통 UI 헬퍼 (데이터 기준 배지 · 상단 요약 바 · AI 시장 해설) ──
+def _norm_chg_ratio_df(df):
+    """df_full_market 등락률 컬럼명 정규화.
+    - 신규 FDR/수집기는 'ChangesRatio', 기존 코드/CSV는 'ChagesRatio' 명칭을 사용 →
+      두 명칭을 모두 수용해 'ChagesRatio' 컬럼으로 통일 (0.00% 전 종목 표시 버그 방지)
+    - 등락률 컬럼이 없고 Close/Changes가 있으면 등락률을 계산해 채움
+    """
+    if df is None or getattr(df, 'empty', True):
+        return df
+    try:
+        if 'ChagesRatio' not in df.columns:
+            if 'ChangesRatio' in df.columns:
+                df = df.rename(columns={'ChangesRatio': 'ChagesRatio'})
+            elif 'Close' in df.columns and 'Changes' in df.columns:
+                _close = pd.to_numeric(df['Close'], errors='coerce').fillna(0)
+                _chg = pd.to_numeric(df['Changes'], errors='coerce').fillna(0)
+                _prev = _close - _chg
+                df = df.copy()
+                df['ChagesRatio'] = ((_chg / _prev.replace(0, float('nan'))) * 100).fillna(0).round(2)
+        elif 'ChangesRatio' in df.columns:
+            _cur = pd.to_numeric(df['ChagesRatio'], errors='coerce').fillna(0)
+            if (_cur.abs() == 0).all():
+                _alt = pd.to_numeric(df['ChangesRatio'], errors='coerce').fillna(0)
+                if (_alt.abs() > 0).any():
+                    df = df.copy()
+                    df['ChagesRatio'] = _alt
+    except Exception:
+        pass
+    return df
+
+
 def _gd3_market_status():
-    """현재 시각(KST) 기준 장 상태 라벨 반환: 정규장 / 야간 / 장외 / 휴장"""
+    """현재 시각(KST) 기준 장 상태 라벨 반환: 정규장 / 장전 / 장마감 / 야간 / 휴장"""
     try:
         _now = datetime.now(timezone(timedelta(hours=9)))
         _hm = _now.hour * 100 + _now.minute
@@ -193,7 +223,11 @@ def _gd3_market_status():
             return "휴장"
         if 900 <= _hm <= 1530:
             return "정규장"
-        if _hm >= 1600 or _hm < 830:
+        if 800 <= _hm < 900:
+            return "장전"
+        if 1530 < _hm < 1800:
+            return "장마감"
+        if _hm >= 1800 or _hm < 800:
             return "야간"
         return "장외"
     except Exception:
@@ -201,15 +235,28 @@ def _gd3_market_status():
 
 
 def _gd3_data_badge():
-    """각 카드·차트 우상단용 배지: 데이터 기준 시각(quant_time) + 장 상태"""
+    """각 카드·차트 우상단용 배지: 데이터 기준 시각(quant_time) + 장 상태
+    - 장외/휴장이면 '종가' 기준임을 함께 표시
+    - 평일 장중인데 데이터가 직전 거래일이면 휴장일(또는 미갱신)로 표시 + 날짜 병기
+    """
     _qt = str(globals().get('quant_time', '') or '')
     _hm = _qt[11:16] if (len(_qt) >= 16 and _qt[4:5] == '-' and ':' in _qt[11:]) else '--:--'
+    _data_date = _qt[:10] if (len(_qt) >= 10 and _qt[4:5] == '-') else ''
+    try:
+        _today = datetime.now(timezone(timedelta(hours=9))).strftime('%Y-%m-%d')
+    except Exception:
+        _today = ''
     _mst = _gd3_market_status()
-    _mcol = '#2ecc71' if _mst == '정규장' else ('#7cc4ff' if _mst == '야간' else '#94a3b8')
+    _stale_day = bool(_data_date and _today and _data_date != _today)
+    if _mst == '정규장' and _stale_day:
+        _mst = '휴장'
+    _mcol = '#2ecc71' if _mst == '정규장' else ('#7cc4ff' if _mst in ('야간', '장전') else '#94a3b8')
+    _date_txt = f" ({_data_date[5:]})" if _stale_day else ""
+    _basis_txt = "" if _mst == '정규장' else " · 종가"
     return (
         "<span style='display:inline-block; font-size:10.5px; color:#cbd5e1; background:rgba(255,255,255,0.06); "
         "border:1px solid rgba(255,255,255,0.16); border-radius:9px; padding:1px 8px; white-space:nowrap;'>"
-        f"기준 {_hm} · <span style='color:{_mcol}; font-weight:bold;'>{_mst}</span></span>"
+        f"기준 {_hm}{_date_txt} · <span style='color:{_mcol}; font-weight:bold;'>{_mst}{_basis_txt}</span></span>"
     )
 
 
@@ -948,7 +995,10 @@ def _sync_and_load_csv_raw(fname):
     local_path = os.path.join(base_dir, 'data', fname)
     if os.path.exists(local_path):
         try:
-            return pd.read_csv(local_path)
+            _df = pd.read_csv(local_path)
+            if fname == 'df_full_market.csv':
+                _df = _norm_chg_ratio_df(_df)
+            return _df
         except:
             pass
     return pd.DataFrame()
@@ -3242,6 +3292,7 @@ def fetch_live_stock_listing():
         df_kq = fdr.StockListing('KOSDAQ')
         if not df_ks.empty or not df_kq.empty:
             df_live = pd.concat([df_ks, df_kq], ignore_index=True)
+            df_live = _norm_chg_ratio_df(df_live)
             for col in ['Code', 'Name', 'Close', 'ChagesRatio', 'Volume', 'Amount']:
                 if col not in df_live.columns:
                     df_live[col] = 0
@@ -3255,6 +3306,7 @@ def fetch_live_stock_listing():
     try:
         url = f'{GITHUB_RAW_BASE}/df_full_market.csv'
         df_live = pd.read_csv(url, encoding='utf-8-sig')
+        df_live = _norm_chg_ratio_df(df_live)
         for col in ['Code', 'Name', 'Close', 'ChagesRatio', 'Volume', 'Amount']:
             if col not in df_live.columns:
                 df_live[col] = 0
@@ -4203,7 +4255,8 @@ if df_summary is not None and not df_summary.empty and '종목/종류' in df_sum
         df_summary = pd.concat([df_summary, new_row], ignore_index=True)
 
 # ── df_full_market 수치 컬럼 전처리 ──────────────────────────
-# 실제 컬럼: Code, Name, Market, Close, ChagesRatio, Volume 등
+# 실제 컬럼: Code, Name, Market, Close, ChagesRatio(또는 ChangesRatio), Volume 등
+df_m = _norm_chg_ratio_df(df_m)
 if not df_m.empty:
     for col in ['Close', 'ChagesRatio', 'Volume', 'Amount', 'Marcap']:
         if col in df_m.columns:
@@ -4273,14 +4326,31 @@ if df_m is not None and not df_m.empty:
                 # 세션 스테이트에 전체 상장 종목 목록 백업 (검색용)
                 st.session_state['df_live_all'] = df_live
 
-                # df_m의 기존 가격 관련 컬럼 드롭 후 머지 (Name 제외)
-                df_m_base = df_m.drop(columns=['Close', 'ChagesRatio', 'Volume', 'Amount'], errors='ignore')
-                df_m = df_m_base.merge(df_live.drop(columns=['Name'], errors='ignore'), on='Code', how='left')
+                # [수정] 장 마감·장전·휴장 등으로 실시간 조회가 전 종목 0값을 반환할 때
+                #        기존 직전 거래일 종가 데이터를 0으로 덮어쓰지 않도록 컬럼 단위로 보호
+                _live_merge = df_live.drop(columns=['Name'], errors='ignore').copy()
+                for _col in ['Close', 'ChagesRatio', 'Volume', 'Amount']:
+                    if _col in _live_merge.columns:
+                        _lv = pd.to_numeric(_live_merge[_col], errors='coerce').fillna(0)
+                        _old_has = (_col in df_m.columns) and (pd.to_numeric(df_m[_col], errors='coerce').fillna(0).abs() > 0).any()
+                        if _old_has and not (_lv.abs() > 0).any():
+                            _live_merge = _live_merge.drop(columns=[_col])
 
-                # 결측치 채우기
+                _old_map_live = df_m.drop_duplicates('Code').set_index('Code') if 'Code' in df_m.columns else pd.DataFrame()
+                _replace_cols = [c for c in ['Close', 'ChagesRatio', 'Volume', 'Amount'] if c in _live_merge.columns]
+
+                # df_m의 기존 가격 관련 컬럼 드롭 후 머지 (Name 제외)
+                df_m_base = df_m.drop(columns=_replace_cols + ['ChangesRatio'], errors='ignore')
+                df_m = df_m_base.merge(_live_merge, on='Code', how='left')
+
+                # 결측치 채우기 (실시간 목록에 없는 종목은 기존 직전 종가 유지)
                 for col in ['Close', 'ChagesRatio', 'Volume', 'Amount']:
                     if col in df_m.columns:
-                        df_m[col] = pd.to_numeric(df_m[col], errors='coerce').fillna(0)
+                        _vals = pd.to_numeric(df_m[col], errors='coerce')
+                        if not _old_map_live.empty and col in _old_map_live.columns:
+                            _fallback = df_m['Code'].map(_old_map_live[col])
+                            _vals = _vals.where(_vals.notna(), pd.to_numeric(_fallback, errors='coerce'))
+                        df_m[col] = _vals.fillna(0)
         except Exception:
             pass  # 실패해도 GitHub CSV 데이터로 자연스럽게 동작
 
@@ -4296,14 +4366,22 @@ if df_m is not None and not df_m.empty:
                 if _zero_ratio > 0.7:
                     _df_naver_rt = fetch_naver_full_market_realtime()
                     if not _df_naver_rt.empty:
-                        df_m_base2 = df_m.drop(columns=['Close', 'ChagesRatio', 'Volume', 'Amount'], errors='ignore')
-                        df_m = df_m_base2.merge(
-                            _df_naver_rt[['Code', 'Close', 'ChagesRatio', 'Volume', 'Amount']],
-                            on='Code', how='left'
-                        )
-                        for col in ['Close', 'ChagesRatio', 'Volume', 'Amount']:
-                            if col in df_m.columns:
-                                df_m[col] = pd.to_numeric(df_m[col], errors='coerce').fillna(0)
+                        # [수정] 네이버 응답도 전 종목 0값이면 기존 종가 데이터 유지
+                        _nvr = _df_naver_rt.drop(columns=['Name'], errors='ignore').copy()
+                        for _col in ['Close', 'ChagesRatio', 'Volume', 'Amount']:
+                            if _col in _nvr.columns and not (pd.to_numeric(_nvr[_col], errors='coerce').fillna(0).abs() > 0).any():
+                                _nvr = _nvr.drop(columns=[_col])
+                        if 'Close' in _nvr.columns:
+                            _old_map_nv = df_m.drop_duplicates('Code').set_index('Code') if 'Code' in df_m.columns else pd.DataFrame()
+                            _rep_nv = [c for c in ['Close', 'ChagesRatio', 'Volume', 'Amount'] if c in _nvr.columns]
+                            df_m_base2 = df_m.drop(columns=_rep_nv + ['ChangesRatio'], errors='ignore')
+                            df_m = df_m_base2.merge(_nvr, on='Code', how='left')
+                            for col in ['Close', 'ChagesRatio', 'Volume', 'Amount']:
+                                if col in df_m.columns:
+                                    _vals_nv = pd.to_numeric(df_m[col], errors='coerce')
+                                    if not _old_map_nv.empty and col in _old_map_nv.columns:
+                                        _vals_nv = _vals_nv.where(_vals_nv.notna(), pd.to_numeric(df_m['Code'].map(_old_map_nv[col]), errors='coerce'))
+                                    df_m[col] = _vals_nv.fillna(0)
         except Exception:
             pass  # 네이버 폴백 실패해도 기존 데이터 유지
 
@@ -6987,6 +7065,12 @@ with col_right:
     fig_p6.update_yaxes(automargin=True)
     max_x = float(df6['ChagesRatio'].max()) if not df6.empty else 30
     fig_p6.update_xaxes(range=[0, max_x * 1.35])
+    if df6.empty or float(df6['ChagesRatio'].abs().max() or 0) <= 0:
+        _p6_st = _gd3_market_status()
+        if _p6_st != '정규장':
+            st.info(f"📭 현재 **{_p6_st}** 상태입니다. 직전 거래일 종가 기준 등락률 데이터가 준비되면 표시됩니다.")
+        else:
+            st.info("📭 표시할 등락률 데이터가 없습니다. 데이터 동기화 후 다시 확인해 주세요.")
     ev_p6 = st.plotly_chart(
         fig_p6, 
         width='stretch', 
@@ -7931,9 +8015,8 @@ def render_stock_analysis_section(code_disp, df_m, df_all, kis_key, kis_sec, vol
                 portfolio = load_portfolio()
                 
                 # 🌟 현재 분석 중인 퀀트 종목을 원클릭으로 내 포트폴리오에 담는 스마트 버튼
-                if code_disp in portfolio:
-                    st.markdown(f"<div style='background:rgba(0,242,254,0.1); border:1px solid rgba(0,242,254,0.3); border-radius:6px; padding:6px 10px; font-size:12px; color:#00f2fe; margin-bottom:8px; text-align:center;'>💼 <b>{name_disp}</b> 종목이 내 포트폴리오에 등록되어 있습니다.</div>", unsafe_allow_html=True)
-                else:
+                # (이미 등록된 종목 안내 띠는 우측 포트폴리오 테이블과 중복되어 제거 — 미등록 종목만 담기 버튼 표시)
+                if code_disp not in portfolio:
                     cur_add_p = current_price_for_gemini or 0.0
                     if st.button(f"➕ [{name_disp}] 내 포트에 즉시 담기", key=f"btn_quick_add_{code_disp}", use_container_width=True):
                         portfolio[code_disp] = {

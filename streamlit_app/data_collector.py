@@ -373,6 +373,13 @@ def collect_full_market():
         df_all = df_all.reset_index(drop=True)
 
         # 컬럼 정리
+        # [수정] FDR 버전/수집 경로에 따라 등락률 컬럼이 'ChangesRatio'로 오는 경우 'ChagesRatio'로 통일
+        if 'ChagesRatio' not in df_all.columns and 'ChangesRatio' in df_all.columns:
+            df_all = df_all.rename(columns={'ChangesRatio': 'ChagesRatio'})
+        elif 'ChagesRatio' not in df_all.columns and 'Close' in df_all.columns and 'Changes' in df_all.columns:
+            _close_v = pd.to_numeric(df_all['Close'], errors='coerce').fillna(0)
+            _chg_v = pd.to_numeric(df_all['Changes'], errors='coerce').fillna(0)
+            df_all['ChagesRatio'] = ((_chg_v / (_close_v - _chg_v).replace(0, float('nan'))) * 100).fillna(0).round(2)
         col_map = {
             'Symbol': 'Code', 'Name': 'Name', 'Market': 'Market',
             'Close': 'Close', 'ChagesRatio': 'ChagesRatio',
