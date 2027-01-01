@@ -5216,8 +5216,6 @@ with col_btn1:
                 "stop_loss": round(float(input_price) * 0.97, 0)
             }
             save_portfolio(portfolio)
-            st.session_state[f"port_input_price_{_target_code}"] = float(input_price)
-            st.session_state[f"port_input_qty_{_target_code}"] = float(input_qty)
             st.toast(f"💼 {_target_name} ({input_qty:.0f}주) 저장 완료!", icon="✅")
             st.rerun()
         else:
@@ -5227,8 +5225,6 @@ with col_btn2:
         if st.button("🗑️ 삭제", width='stretch', key=f"btn_port_del_{_target_code}"):
             del portfolio[_target_code]
             save_portfolio(portfolio)
-            st.session_state.pop(f"port_input_price_{_target_code}", None)
-            st.session_state.pop(f"port_input_qty_{_target_code}", None)
             st.toast(f"🗑️ {_target_name} 삭제 완료", icon="✅")
             st.rerun()
     else:
