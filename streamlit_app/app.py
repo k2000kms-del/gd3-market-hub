@@ -1006,6 +1006,68 @@ def _sync_and_load_csv_raw(fname):
             pass
     return pd.DataFrame()
 
+def _portfolio_cipher_key(token):
+    """GITHUB_TOKEN 기반 포트폴리오 번들 복호화 키 유도 (값은 외부에 노출하지 않음)."""
+    import hashlib
+    return hashlib.sha256(("gd3-portfolio-bundle-v1:" + str(token or "")).encode("utf-8")).digest()
+
+def _decrypt_portfolio_blob(blob_text, token):
+    """공개 저장소에 커밋된 암호화 포트폴리오 번들(data/my_portfolio.enc)을 복호화."""
+    import hashlib
+    try:
+        if not blob_text or not token:
+            return None
+        text = blob_text.strip()
+        if text.startswith("GD3PORTFOLIO1:"):
+            text = text[len("GD3PORTFOLIO1:"):]
+        raw = base64.b64decode(text)
+        key = _portfolio_cipher_key(token)
+        out = bytearray()
+        counter = 0
+        while len(out) < len(raw):
+            ks = hashlib.sha256(key + counter.to_bytes(4, "big")).digest()
+            remain = len(raw) - len(out)
+            n = min(len(ks), remain)
+            for i in range(n):
+                out.append(raw[len(out)] ^ ks[i])
+            counter += 1
+        data = json.loads(out.decode("utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception as e:
+        print(f"DEBUG: _decrypt_portfolio_blob failed: {redact_secrets(e)}")
+        return None
+
+def _encrypt_portfolio_blob(data, token):
+    """포트폴리오 딕셔너리를 GITHUB_TOKEN 기반으로 암호화해 번들 문자열로 반환."""
+    import hashlib
+    if not token or not isinstance(data, dict):
+        return ""
+    raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    key = _portfolio_cipher_key(token)
+    out = bytearray()
+    counter = 0
+    while len(out) < len(raw):
+        ks = hashlib.sha256(key + counter.to_bytes(4, "big")).digest()
+        n = min(len(ks), len(raw) - len(out))
+        for i in range(n):
+            out.append(raw[len(out)] ^ ks[i])
+        counter += 1
+    return "GD3PORTFOLIO1:" + base64.b64encode(bytes(out)).decode("ascii")
+
+def _load_github_token_safe():
+    tok = ""
+    try:
+        if hasattr(st, "secrets"):
+            try:
+                tok = st.secrets["GITHUB_TOKEN"] or ""
+            except Exception:
+                tok = st.secrets.get("GITHUB_TOKEN", "") or ""
+    except Exception:
+        pass
+    if not tok:
+        tok = os.environ.get("GITHUB_TOKEN", "") or ""
+    return str(tok).strip()
+
 def load_portfolio(force_remote: bool = False):
     base_dir = os.path.dirname(os.path.abspath(__file__))
     root_dir = os.path.dirname(base_dir)
@@ -1116,6 +1178,38 @@ def load_portfolio(force_remote: bool = False):
     except Exception:
         pass
 
+    # 2-2. 암호화 포트폴리오 번들 폴백 (공개 저장소에는 암호문만 커밋, GITHUB_TOKEN 보유 시에만 복호화)
+    try:
+        _gh_tok = _load_github_token_safe()
+        if _gh_tok:
+            _enc_candidates = [
+                os.path.join(base_dir, 'data', 'my_portfolio.enc'),
+                os.path.join(root_dir, 'data', 'my_portfolio.enc'),
+                os.path.join(base_dir, 'streamlit_app', 'data', 'my_portfolio.enc'),
+                os.path.join(root_dir, 'streamlit_app', 'data', 'my_portfolio.enc'),
+            ]
+            for _enc_path in dict.fromkeys(_enc_candidates):
+                if not os.path.exists(_enc_path):
+                    continue
+                try:
+                    with open(_enc_path, 'r', encoding='utf-8') as _ef:
+                        _enc_text = _ef.read()
+                    _enc_data = _decrypt_portfolio_blob(_enc_text, _gh_tok)
+                    if isinstance(_enc_data, dict) and _enc_data:
+                        st.session_state['session_portfolio'] = _enc_data
+                        try:
+                            os.makedirs(os.path.dirname(port_path), exist_ok=True)
+                            with open(port_path, 'w', encoding='utf-8') as _pf:
+                                json.dump(_enc_data, _pf, ensure_ascii=False, indent=2)
+                            _backup_portfolio_daily(_enc_data)
+                        except Exception:
+                            pass
+                        return _enc_data
+                except Exception as _enc_err:
+                    print(f"DEBUG: load_portfolio encrypted fallback failed: {redact_secrets(_enc_err)}")
+    except Exception:
+        pass
+
     # 3. GitHub 원격 저장소 폴백 (토큰이 있고 원격 파일이 존재하는 경우)
     remote_data = fetch_remote_portfolio()
     if remote_data is not None:
@@ -1132,34 +1226,32 @@ def load_portfolio(force_remote: bool = False):
     return {}
 
 def _save_portfolio_to_github(portfolio):
-    """GitHub REST API를 통해 data/my_portfolio.json을 원격 리포지토리에 영구 커밋"""
+    """GitHub REST API를 통해 data/my_portfolio.enc(암호화 번들)로 영구 커밋
+    (공개 저장소에 평문 보유종목이 노출되지 않도록 암호문만 저장한다)"""
     try:
-        gh_token = ""
-        if hasattr(st, "secrets"):
-            gh_token = st.secrets.get("GITHUB_TOKEN", "")
-        if not gh_token:
-            gh_token = os.environ.get("GITHUB_TOKEN", "")
-        if not gh_token:
+        gh_token = _load_github_token_safe()
+        if not gh_token or not isinstance(portfolio, dict) or not portfolio:
             return
-        
-        url = "https://api.github.com/repos/k2000kms-del/gd3-market-hub/contents/data/my_portfolio.json"
+        _blob = _encrypt_portfolio_blob(portfolio, gh_token)
+        if not _blob:
+            return
+
+        url = "https://api.github.com/repos/k2000kms-del/gd3-market-hub/contents/data/my_portfolio.enc"
         headers = {
             "Authorization": f"token {gh_token}",
             "Accept": "application/vnd.github.v3+json"
         }
         res = requests.get(url, headers=headers, timeout=3)
         sha = res.json().get('sha') if res.status_code == 200 else None
-        
-        content_str = json.dumps(portfolio, ensure_ascii=False, indent=2)
-        content_b64 = base64.b64encode(content_str.encode('utf-8')).decode('utf-8')
-        
+
+        content_b64 = base64.b64encode(_blob.encode('utf-8')).decode('utf-8')
         payload = {
-            "message": "Update portfolio via Dashboard UI",
+            "message": "Update encrypted portfolio bundle via Dashboard UI",
             "content": content_b64
         }
         if sha:
             payload["sha"] = sha
-            
+
         requests.put(url, headers=headers, json=payload, timeout=5)
     except Exception as e:
         print(f"DEBUG: _save_portfolio_to_github failed: {redact_secrets(e)}")
