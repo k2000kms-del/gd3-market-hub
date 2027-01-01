@@ -4988,8 +4988,11 @@ if _search_q:
 portfolio = load_portfolio()
 
 st.sidebar.markdown('---')
-st.sidebar.markdown('### 🤖 Gemini 최신 모델(3.8+) 실시간 투자 & 헬프 어드바이저')
+st.sidebar.markdown('### 🤖 Gemini 투자 어드바이저')
 st.sidebar.caption('대시보드 질문뿐만 아니라 **"현재 종목을 사야 할지, 팔아야 할지, 목표가는 얼마인지"** 실시간으로 자유롭게 질문하세요.')
+_sb_used_model = st.session_state.get('_gd3_last_sidebar_model', '')
+_sb_model_hint = _sb_used_model or ((_GEMINI_MODELS_CACHE.get('models') or ['Gemini 3.8+'])[0])
+st.sidebar.caption(f"⚙️ 사용 모델: `{_sb_model_hint}` (질문 시 최신 모델 자동 선택)")
 
 # 1. API Key 불러오기 및 입력창
 import os
@@ -5037,7 +5040,7 @@ else:
         unsafe_allow_html=True
     )
 
-with st.sidebar.expander("🔑 Gemini API Key 변경 (필요시에만 설정)", expanded=not is_valid_gemini_format):
+with st.sidebar.expander("⚙️ 고급 설정 · 🔑 Gemini API Key 변경", expanded=False):
     new_gemini_input = st.text_input(
         "Google Gemini API Key",
         type="password",
@@ -5062,8 +5065,8 @@ with st.sidebar.expander("🔑 Gemini API Key 변경 (필요시에만 설정)", 
 
 gemini_api_key = new_gemini_input.strip() if (new_gemini_input.strip() and new_gemini_input.strip() != _current_gemini_key) else _current_gemini_key
 
-# 2. 대시보드 상태 및 실시간 데이터 첨부 여부
-attach_status = st.sidebar.checkbox("실시간 종목/시장 데이터 첨부", value=True, help="체크하면 현재 선택된 종목의 시세, 퀀트 점수, 외국인/기관 수급 및 대시보드 상태가 AI에게 함께 전달되어 훨씬 정확한 투자 조언을 받으실 수 있습니다.")
+# 2. 실시간 종목/시장 데이터는 항상 첨부 (체크박스 제거)
+attach_status = True
 
 # 3. 질문 입력창
 gemini_prompt = st.sidebar.text_area(
@@ -5072,13 +5075,13 @@ gemini_prompt = st.sidebar.text_area(
     label_visibility="collapsed"
 )
 
-if st.sidebar.button("Gemini 최신 모델에게 질문하기", width='stretch'):
+if st.sidebar.button("질문하기", width='stretch'):
     if not gemini_api_key:
         st.sidebar.error("🔑 API Key를 먼저 입력해 주세요.")
     elif not gemini_prompt.strip():
         st.sidebar.warning("✏️ 질문을 입력해 주세요.")
     else:
-        with st.sidebar.spinner("🤖 Gemini 최신 모델 AI가 실시간 분석 답변을 생성하는 중..."):
+        with st.sidebar.spinner("🤖 AI가 답변을 생성하는 중..."):
             diag_info = ""
             if attach_status:
                 cur_code = st.session_state.get('sel_code', '005930')
@@ -5170,8 +5173,9 @@ if st.sidebar.button("Gemini 최신 모델에게 질문하기", width='stretch')
                         cands = r.json().get('candidates', [])
                         if cands and 'content' in cands[0] and 'parts' in cands[0]['content']:
                             ans = cands[0]['content']['parts'][0]['text']
-                            st.sidebar.success(f"🤖 GD 3.0 AI 실시간 투자 어드바이저 답변:")
+                            st.sidebar.success(f"🤖 Gemini 투자 어드바이저 답변 ({model_name}):")
                             st.sidebar.markdown(ans)
+                            st.session_state['_gd3_last_sidebar_model'] = model_name
                             success = True
                             used_model_name = model_name
                             break
