@@ -183,6 +183,205 @@ def _gd3_auth_gate():
 
 _gd3_auth_gate()
 
+# ── 📌 GD3 공통 UI 헬퍼 (데이터 기준 배지 · 상단 요약 바 · AI 시장 해설) ──
+def _gd3_market_status():
+    """현재 시각(KST) 기준 장 상태 라벨 반환: 정규장 / 야간 / 장외 / 휴장"""
+    try:
+        _now = datetime.now(timezone(timedelta(hours=9)))
+        _hm = _now.hour * 100 + _now.minute
+        if _now.weekday() >= 5:
+            return "휴장"
+        if 900 <= _hm <= 1530:
+            return "정규장"
+        if _hm >= 1600 or _hm < 830:
+            return "야간"
+        return "장외"
+    except Exception:
+        return "정규장"
+
+
+def _gd3_data_badge():
+    """각 카드·차트 우상단용 배지: 데이터 기준 시각(quant_time) + 장 상태"""
+    _qt = str(globals().get('quant_time', '') or '')
+    _hm = _qt[11:16] if (len(_qt) >= 16 and _qt[4:5] == '-' and ':' in _qt[11:]) else '--:--'
+    _mst = _gd3_market_status()
+    _mcol = '#2ecc71' if _mst == '정규장' else ('#7cc4ff' if _mst == '야간' else '#94a3b8')
+    return (
+        "<span style='display:inline-block; font-size:10.5px; color:#cbd5e1; background:rgba(255,255,255,0.06); "
+        "border:1px solid rgba(255,255,255,0.16); border-radius:9px; padding:1px 8px; white-space:nowrap;'>"
+        f"기준 {_hm} · <span style='color:{_mcol}; font-weight:bold;'>{_mst}</span></span>"
+    )
+
+
+def _gd3_head_html(title, extra_right=""):
+    """패널 제목(좌) + 기준 시각·장 상태 배지(우) 한 줄 헤더 HTML"""
+    return (
+        "<div class='gd3-panel-head' style='display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap; margin:0 0 2px;'>"
+        f"<span style='font-size:1.05rem; font-weight:700; color:#fafafa; white-space:nowrap;'>{title}</span>"
+        f"<span style='display:flex; gap:6px; align-items:center; white-space:nowrap;'>{extra_right}{_gd3_data_badge()}</span></div>"
+    )
+
+
+def _fmt_krw_short(v):
+    try:
+        v = float(v)
+    except Exception:
+        return "-"
+    if abs(v) >= 1e8:
+        return f"{v/1e8:,.2f}억원"
+    if abs(v) >= 1e4:
+        return f"{v/1e4:,.0f}만원"
+    return f"{v:,.0f}원"
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def _gd3_portfolio_summary(items, fallback_items=()):
+    """포트폴리오 실시간 평가손익/수익률 합계 (네이버 실시간 1순위, df_m 종가 폴백)"""
+    _fb = dict(fallback_items or ())
+    _cache = {}
+
+    def _px(code):
+        try:
+            _info = fetch_realtime_stock_info(code)
+            if _info and float(_info.get('price', 0) or 0) > 0:
+                return code, float(_info['price'])
+        except Exception:
+            pass
+        return code, float(_fb.get(code, 0.0) or 0.0)
+
+    _codes = [c for c, _e, _q in items]
+    try:
+        with ThreadPoolExecutor(max_workers=min(max(len(_codes), 1), 8)) as _pool:
+            for _c, _p in _pool.map(_px, _codes):
+                _cache[_c] = _p
+    except Exception:
+        for _c in _codes:
+            _c2, _p2 = _px(_c)
+            _cache[_c2] = _p2
+
+    _cost = 0.0
+    _val = 0.0
+    for _c, _e, _q in items:
+        if _e <= 0 or _q <= 0:
+            continue
+        _p = float(_cache.get(_c, 0.0) or 0.0)
+        if _p <= 0:
+            _p = _e
+        _cost += _e * _q
+        _val += _p * _q
+    _pnl = _val - _cost
+    _ret = (_pnl / _cost * 100.0) if _cost > 0 else 0.0
+    return {'cost': _cost, 'value': _val, 'pnl': _pnl, 'ret': _ret}
+
+
+def _gd3_gemini_key():
+    """현재 세션/서버에 설정된 Gemini API Key 조회 (값은 절대 출력/기록하지 않음)"""
+    try:
+        _k = str(st.session_state.get('_gd3_session_gemini_key') or '').strip()
+        if _k:
+            return _k
+    except Exception:
+        pass
+    try:
+        _k = str(_load_gemini_api_key() or '').strip()
+        if _k:
+            return _k
+    except Exception:
+        pass
+    try:
+        return str(os.environ.get('GEMINI_API_KEY', '') or '').strip()
+    except Exception:
+        return ''
+
+
+def get_market_ai_insight(insight_key, prompt_body, key_sig=""):
+    """'오늘의 시장 판단' 카드용 AI 한줄 해설 (Gemini 3.8+ 모델)
+    - 같은 데이터(insight_key)는 세션에 10분 캐시 → 5초 자동 갱신 중에도 API 재호출 없음
+    - 실패 시 2분 쿨다운(재시도 폭주 방지) + 마지막 성공 해설 유지
+    반환: {'text': str, 'source': 'ai' | 'no_key' | 'error', 'model': str}
+    """
+    _ss_key = f"_gd3_mkt_ai_{insight_key}_{key_sig}"
+    _cached = None
+    try:
+        _cached = st.session_state.get(_ss_key)
+        if _cached and (time.time() - float(_cached.get('ts', 0) or 0) < 600):
+            return _cached.get('res') or {'text': '', 'source': 'error', 'model': ''}
+    except Exception:
+        _cached = None
+
+    _api_key = _gd3_gemini_key()
+    if not _api_key:
+        return {'text': '', 'source': 'no_key', 'model': ''}
+
+    # 실패 쿨다운(2분): 자동 새로고침 때마다 같은 실패 요청을 반복하지 않음
+    try:
+        _fails = st.session_state.get('_gd3_mkt_ai_fail') or {}
+        _fail_ts = float(_fails.get(_ss_key, 0) or 0)
+        if _fail_ts and (time.time() - _fail_ts < 120):
+            _last_ok = st.session_state.get('_gd3_mkt_ai_last_ok')
+            if _last_ok and _last_ok.get('text'):
+                return _last_ok
+            return {'text': '', 'source': 'error', 'model': ''}
+    except Exception:
+        pass
+
+    _headers = {"Content-Type": "application/json"}
+    _system = (
+        "너는 'GD 3.0 Market Hub'의 시장 해설가야. 아래 [추세 판단]과 [AI 단기 신호]를 종합해 "
+        "지금 시장 상황을 한국어 1~2문장(70~110자 내외)으로 간결하게 해설해줘.\n"
+        "규칙: ① 두 판단이 서로 반대 방향이면 '추세는 약하지만 단기 신호는 바닥권'처럼 왜 다른지까지 자연스럽게 설명해. "
+        "② 매수/매도 지시·투자 권유·면책 문구·제목·이모지 남발 금지. ③ 숫자는 제공된 값만 사용. "
+        "④ 출력은 해설 문장만, 따옴표·마크다운·줄바꿈 없이."
+    )
+    _payload = {
+        "contents": [{"parts": [{"text": prompt_body}]}],
+        "generationConfig": {"temperature": 0.4, "maxOutputTokens": 800},
+        "systemInstruction": {"parts": [{"text": _system}]},
+    }
+    try:
+        _models = get_gemini_candidate_models(_api_key, limit=3)
+    except Exception:
+        _models = []
+    for _mn in _models:
+        _url = f"https://generativelanguage.googleapis.com/v1beta/models/{_mn}:generateContent?key={_api_key}"
+        try:
+            _r = requests.post(_url, json=_payload, headers=_headers, timeout=10)
+            if _r.status_code == 200:
+                _cands = _r.json().get('candidates', [])
+                _txt = ''
+                if _cands:
+                    _parts = _cands[0].get('content', {}).get('parts', []) or []
+                    _txt = ''.join(str(_p.get('text', '')) for _p in _parts)
+                _txt = re.sub(r'\s+', ' ', _txt).strip().strip('"\'`')
+                if len(_txt) >= 10:
+                    if len(_txt) > 170:
+                        _txt = _txt[:167].rstrip() + '…'
+                    _res = {'text': _txt, 'source': 'ai', 'model': _mn}
+                    try:
+                        st.session_state[_ss_key] = {'ts': time.time(), 'res': _res}
+                        st.session_state['_gd3_mkt_ai_last_ok'] = _res
+                    except Exception:
+                        pass
+                    return _res
+            else:
+                mark_gemini_model_failure(_mn, _r.status_code)
+                if _r.status_code in (400, 401, 403):
+                    break
+        except Exception:
+            continue
+
+    try:
+        _fails = dict(st.session_state.get('_gd3_mkt_ai_fail') or {})
+        _fails[_ss_key] = time.time()
+        st.session_state['_gd3_mkt_ai_fail'] = _fails
+        _last_ok = st.session_state.get('_gd3_mkt_ai_last_ok')
+        if _last_ok and _last_ok.get('text'):
+            return _last_ok
+    except Exception:
+        pass
+    return {'text': '', 'source': 'error', 'model': ''}
+
+
 # ── ⚡ 스마트 실시간 스캘핑 모드 최적화 ──
 if st.session_state.get('auto_refresh_enabled', False):
     st_autorefresh(interval=5000, key="data_refresh_5s")   # 스캘핑 ON: 5초
@@ -215,6 +414,26 @@ button, a, select, input, .stButton button, [role="button"] {
     font-size: 13px !important;
     border-radius: 6px !important;
 }
+
+/* ── 📌 상단 고정 요약 바 (스크롤 시 상단 고정) ── */
+div[data-testid="stHorizontalBlock"]:has(.gd3-topbar-anchor) {
+    position: sticky !important;
+    top: 0.25rem !important;
+    z-index: 999 !important;
+    background: #0d1524 !important;
+    border: 1px solid rgba(78,159,245,0.35) !important;
+    border-radius: 10px !important;
+    padding: 5px 8px !important;
+    margin-bottom: 4px !important;
+    box-shadow: 0 4px 14px rgba(0,0,0,0.5) !important;
+    align-items: center !important;
+    gap: 0.35rem !important;
+}
+.gd3-topbar-anchor { display:flex; align-items:center; gap:10px; flex-wrap:wrap; font-family:'malgun gothic',sans-serif; font-size:11.5px; line-height:1.3; }
+.gd3-topbar-tag { font-size:10.5px; font-weight:bold; color:#7cc4ff; background:rgba(78,159,245,0.14); border:1px solid rgba(78,159,245,0.4); border-radius:8px; padding:1px 7px; white-space:nowrap; }
+.gd3-kpi { white-space:nowrap; }
+.gd3-kpi-l { color:#94a3b8; font-size:10.5px; }
+div[data-testid="stHorizontalBlock"]:has(.gd3-topbar-anchor) button { min-height: 30px !important; height: 30px !important; padding: 0 6px !important; font-size: 11px !important; }
 
 @media (max-width: 1024px) {
     .block-container {
@@ -3329,11 +3548,12 @@ def get_sector_spin_html(df_m):
         """)
 
     cards_html = ''.join(cards)
+    _spin_badge = _gd3_data_badge()
     return f"""
     <div style="background: linear-gradient(135deg, #1e222d 0%, #161a23 100%); border: 1px solid #2a2e39; border-radius: 10px; padding: 10px 14px; margin-bottom: 14px; font-family: 'malgun gothic', sans-serif;">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+      <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 6px;">
         <span style="font-size: 13px; font-weight: bold; color: #f1f3f5;">⚡ 실시간 시장 자금 순환매(Sector Spin) 지도</span>
-        <span style="font-size: 11px; color: #00e676; font-weight: bold;">⚡ 09:00~15:30 네이버 실시간 집계</span>
+        {_spin_badge}
       </div>
       <div style="display: flex; gap: 8px; flex-wrap: wrap;">
         {cards_html}
@@ -4497,7 +4717,8 @@ def _get_active_telegram_credentials():
             pass
     return (token or "").strip(), str(chat_id or "").strip()
 
-if st.sidebar.button("🔄 최신 데이터 즉시 동기화", type="primary", use_container_width=True, help="클라우드 및 거래소 최신 데이터를 즉시 강제 다운로드하고 텔레그램과 동기화합니다."):
+def _gd3_force_sync():
+    """상단 요약 바 [🔄 지금 갱신] 버튼: 전체 캐시 초기화 + 텔레그램 동기화 후 재실행"""
     st.cache_data.clear()
     # 세션 레벨 실시간 시세 캐시도 완전 초기화 (stale 데이터 반환 방지)
     st.session_state.pop('df_live_all', None)
@@ -4621,7 +4842,7 @@ with st.sidebar.expander("🏛️ 체슬리AI 특급 인텔리전스 레이더",
     - **😱 VIX & 풋콜**: 헤지펀드 공포 지수 & 파생 심리 감시
     - **🏛️ 옵션 Max Pain**: 만기 주간 외국인 지수 가두리 밴드
     """)
-    st.caption("※ 실시간 신호 및 가두리 밴드는 메인 대시보드 상단 레이더 바에 실시간 표기됩니다.")
+    st.caption("※ 실시간 신호 및 가두리 밴드는 메인 대시보드 '🧭 오늘의 시장 판단' 카드에 실시간 표기됩니다.")
 
 st.sidebar.markdown("---")
 st.sidebar.markdown("### 🎯 Quant Buy TOP 10")
@@ -4636,25 +4857,6 @@ q_sort_by = st.sidebar.radio(
 options_list = ["선택 안 함 (검색 사용)"]
 code_to_name_map = {}
 default_idx = 0
-
-st.sidebar.markdown('### ⚡ 실시간 스캘핑 모드')
-
-is_auto_on = st.session_state.get('auto_refresh_enabled', False)
-if is_auto_on:
-    btn_label = "🟢 5초 실시간 갱신 [ON] (탭하여 끄기)"
-    btn_type = "primary"
-else:
-    btn_label = "⚪ 5초 실시간 갱신 [OFF] (탭하여 켜기)"
-    btn_type = "secondary"
-
-if st.sidebar.button(btn_label, type=btn_type, width='stretch', key='btn_auto_refresh_toggle'):
-    st.session_state['auto_refresh_enabled'] = not is_auto_on
-    st.rerun()
-
-if is_auto_on:
-    st.sidebar.markdown("<div style='background:rgba(46,204,113,0.15); border:1px solid #2ecc71; border-radius:6px; padding:6px 10px; font-size:12px; color:#2ecc71; font-weight:bold; margin-top:-6px; text-align:center;'>🟢 5초 실시간 갱신 동작 중</div>", unsafe_allow_html=True)
-else:
-    st.sidebar.markdown("<div style='background:rgba(255,255,255,0.05); border:1px solid rgba(255,255,255,0.1); border-radius:6px; padding:6px 10px; font-size:12px; color:#888888; margin-top:-6px; text-align:center;'>⚪ 5초 자동 갱신 꺼짐 (버튼 탭 시 가동)</div>", unsafe_allow_html=True)
 
 st.sidebar.markdown('---')
 st.sidebar.markdown('### 🔍 종목 검색')
@@ -5228,6 +5430,46 @@ try:
 except Exception as stale_err:
     print(f"DEBUG: 퀀트 신선도 체크 에러: {stale_err}")
 
+# ── 🏛️ 체슬리AI 인텔리전스 지표 (상단 요약 바 · 통합 카드 공용, 60초 캐시) ──
+@st.cache_data(ttl=60)
+def get_chesley_dashboard_metrics():
+    try:
+        from telegram_notifier import (
+            check_gd_vasily_signal,
+            check_gd_bod_signal,
+            fetch_vix_and_putcall_indicator,
+            is_option_expiry_week,
+            get_option_max_pain_info
+        )
+        v = check_gd_vasily_signal()
+        b = check_gd_bod_signal()
+        vp = fetch_vix_and_putcall_indicator()
+        is_exp, d_days, exp_date, exp_type = is_option_expiry_week()
+        mp = get_option_max_pain_info()
+        return {
+            'v': v, 'b': b, 'vp': vp,
+            'opt': {
+                'is_exp': is_exp, 'd_days': d_days, 'exp_date': exp_date,
+                'exp_type': exp_type, 'lower': mp.get('lower_band', 6587),
+                'upper': mp.get('upper_band', 6788), 'stance': mp.get('foreign_stance', '가두리 박스권'),
+                'guide_action': mp.get('guide_action', '💡 외인 지수 가두리 밴드 (하단 지지 매수 / 상단 저항 익절)')
+            }
+        }
+    except Exception as _e:
+        print(f"DEBUG: Chesley metrics error: {_e}")
+        return {
+            'v': {'active': False, 'disparity': -0.93, 'rsi': 42.0},
+            'b': {'active': True, 'stage_name': 'BOD 1단계 (공격형 - 눌림목 1차 진입)', 'drawdown': -5.4, 'rsi': 37.0},
+            'vp': {'vix': 14.53, 'vix_val': 14.53, 'vix_status': '안정권 🟢', 'put_call_ratio': 0.72},
+            'opt': {
+                'is_exp': False, 'd_days': 5, 'exp_date': '2026-09-10',
+                'exp_type': '선물·옵션 동시만기일 (쿼드러플 위칭데이 ⚡)', 'lower': 6587,
+                'upper': 6788, 'stance': '가두리 박스권 유도',
+                'guide_action': '💡 외인 지수 가두리 밴드 (하단 지지 매수 / 상단 저항 익절)'
+            }
+        }
+
+
 # KOSPI 20일선 기반 실시간 자산배분 판단
 kospi_close, kospi_ma20, success = get_kospi_ma20()
 if success:
@@ -5250,33 +5492,121 @@ else:
     regime_desc = "지수 수집 실패로 기본 자산배분 비중(현금 30% / 주식 70%)을 권장합니다."
     regime_color = "#7f8c8d"
 
-title_col_left, title_col_right = st.columns([7, 5])
+rel_t = _relative_time(quant_time)
+rel_t_str = f" ({rel_t})" if rel_t else ""
+refresh_badge = " <span style='background:rgba(46,204,113,0.2); color:#2ecc71; border:1px solid #2ecc71; font-size:11px; font-weight:bold; padding:2px 8px; border-radius:10px;'>⚡ 5초 실시간 갱신 중</span>" if st.session_state.get('auto_refresh_enabled', False) else ""
+st.markdown(f"""<div style="padding-top: 6px; padding-bottom: 2px; overflow: visible; line-height: 1.4;">
+    <h3 style="margin: 0; padding: 0; display: inline-block; font-size: 1.35rem; font-weight: 700; color: #f1f5f9;">📊 실시간 시장 종합 대시보드</h3>{refresh_badge}
+    <span style="font-size: 0.85rem; color: #94a3b8; font-weight: normal; margin-left: 8px;">(퀀트 업데이트: {quant_time}{rel_t_str})</span>
+</div>""", unsafe_allow_html=True)
+st.caption("💡 왼쪽 사이드바의 '종목 검색'을 통해 종목을 선택하시면, 하단 일봉 차트가 실시간으로 비동기 갱신됩니다.")
 
-with title_col_left:
-    rel_t = _relative_time(quant_time)
-    rel_t_str = f" ({rel_t})" if rel_t else ""
-    refresh_badge = " <span style='background:rgba(46,204,113,0.2); color:#2ecc71; border:1px solid #2ecc71; font-size:11px; font-weight:bold; padding:2px 8px; border-radius:10px;'>⚡ 5초 실시간 갱신 중</span>" if st.session_state.get('auto_refresh_enabled', False) else ""
-    st.markdown(f"""<div style="padding-top: 6px; padding-bottom: 4px; overflow: visible; line-height: 1.4;">
-        <h3 style="margin: 0; padding: 0; display: inline-block; font-size: 1.35rem; font-weight: 700; color: #f1f5f9;">📊 실시간 시장 종합 대시보드</h3>{refresh_badge}
-        <span style="font-size: 0.85rem; color: #94a3b8; font-weight: normal; margin-left: 8px;">(퀀트 업데이트: {quant_time}{rel_t_str})</span>
-    </div>""", unsafe_allow_html=True)
-    st.caption("💡 왼쪽 사이드바의 '종목 검색'을 통해 종목을 선택하시면, 하단 일봉 차트가 실시간으로 비동기 갱신됩니다.")
+# ── 📌 [상단 고정 요약 바] 지수 · 포트폴리오 손익 · 핵심 신호 2개 + 새로고침 클러스터 ──
+def _gd3_topbar_kpis():
+    _cells = []
+    try:
+        _nv = fetch_naver_realtime_indices() or {}
+    except Exception:
+        _nv = {}
 
-with title_col_right:
-    regime_html = f"""<div style="background-color: #111920; padding: 10px 14px; border-radius: 8px; border: 1px solid rgba(78, 159, 245, 0.2); color: #fff; margin-bottom: 5px;">
-        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 5px;">
-            <span style="font-size: 11px; font-weight: bold; color: #ff922b; font-family: 'malgun gothic', sans-serif;">💵 권장 자산 배분 가이드</span>
-            <span style="font-size: 10px; color: {regime_color}; font-weight: bold; font-family: 'malgun gothic', sans-serif;">{market_regime}</span>
-        </div>
-        <div style="display: flex; height: 14px; border-radius: 7px; overflow: hidden; background-color: #333; margin-bottom: 5px;">
-            <div style="width: {rec_stock}%; background-color: #3498db; display: flex; align-items: center; justify-content: center; color: white; font-size: 9px; font-weight: bold; font-family: 'malgun gothic', sans-serif;">주식 {rec_stock:.0f}%</div>
-            <div style="width: {rec_cash}%; background-color: #e67e22; display: flex; align-items: center; justify-content: center; color: white; font-size: 9px; font-weight: bold; font-family: 'malgun gothic', sans-serif;">현금 {rec_cash:.0f}%</div>
-        </div>
-        <div style="font-size: 10px; color: #bbb; line-height: 1.3; font-family: 'malgun gothic', sans-serif;">
-            <strong>지침:</strong> {regime_desc}
-        </div>
-    </div>"""
-    st.markdown(regime_html, unsafe_allow_html=True)
+    def _idx_cell(_label, _info):
+        if not _info:
+            return f"<span class='gd3-kpi'><span class='gd3-kpi-l'>{_label}</span> <b>--</b></span>"
+        _p = float(_info.get('price', 0) or 0)
+        _c = float(_info.get('chg', 0) or 0)
+        _col = '#ff6b6b' if _c > 0 else ('#4e9ff5' if _c < 0 else '#94a3b8')
+        _tri = '▲' if _c > 0 else ('▼' if _c < 0 else '-')
+        return (f"<span class='gd3-kpi'><span class='gd3-kpi-l'>{_label}</span> "
+                f"<b style='color:#f1f5f9;'>{_p:,.2f}</b> "
+                f"<span style='color:{_col}; font-weight:bold;'>{_tri} {_c:+.2f}%</span></span>")
+
+    _cells.append(_idx_cell('코스피', _nv.get('코스피')))
+    _cells.append(_idx_cell('코스닥', _nv.get('코스닥')))
+
+    # 나스닥100 선물 (CME NQ)
+    try:
+        _nq = fetch_nasdaq100_futures_realtime() or {}
+    except Exception:
+        _nq = {}
+    if _nq and _nq.get('price'):
+        _np = float(_nq.get('price', 0) or 0)
+        _nc = float(_nq.get('chg', 0) or 0)
+        _ncol = '#ff6b6b' if _nc > 0 else ('#4e9ff5' if _nc < 0 else '#94a3b8')
+        _ntri = '▲' if _nc > 0 else ('▼' if _nc < 0 else '-')
+        _cells.append(f"<span class='gd3-kpi'><span class='gd3-kpi-l'>나스닥100 선물</span> <b style='color:#f1f5f9;'>{_np:,.2f}</b> <span style='color:{_ncol}; font-weight:bold;'>{_ntri} {_nc:+.2f}%</span></span>")
+    else:
+        _cells.append("<span class='gd3-kpi'><span class='gd3-kpi-l'>나스닥100 선물</span> <b>--</b></span>")
+
+    # 내 포트폴리오 평가손익 / 수익률
+    try:
+        _pitems = tuple(sorted(
+            (str(_k).split('.')[0].strip().zfill(6), float(_v.get('entry_price', 0) or 0), float(_v.get('qty', 0) or 0))
+            for _k, _v in (portfolio or {}).items()
+        ))
+    except Exception:
+        _pitems = ()
+    if _pitems:
+        _fb = {}
+        try:
+            if df_m is not None and not df_m.empty and 'Code' in df_m.columns:
+                _c_s = df_m['Code'].astype(str).str.split('.').str[0].str.strip().str.zfill(6)
+                for _c0, _e0, _q0 in _pitems:
+                    _mm = df_m[_c_s == _c0]
+                    if not _mm.empty:
+                        _cv = pd.to_numeric(_mm.iloc[0]['Close'], errors='coerce')
+                        if pd.notna(_cv) and _cv > 0:
+                            _fb[_c0] = float(_cv)
+        except Exception:
+            _fb = {}
+        try:
+            _ps = _gd3_portfolio_summary(_pitems, tuple(sorted(_fb.items())))
+        except Exception:
+            _ps = {}
+        if _ps and _ps.get('cost', 0) > 0:
+            _pnl = float(_ps.get('pnl', 0) or 0)
+            _ret = float(_ps.get('ret', 0) or 0)
+            _pcol = '#ff6b6b' if _pnl > 0 else ('#4e9ff5' if _pnl < 0 else '#94a3b8')
+            _tri = '▲' if _pnl > 0 else ('▼' if _pnl < 0 else '-')
+            _cells.append(f"<span class='gd3-kpi'><span class='gd3-kpi-l'>내 포트폴리오</span> <b style='color:{_pcol};'>{_fmt_krw_short(_pnl)}</b> <span style='color:{_pcol}; font-weight:bold;'>{_tri} {_ret:+.1f}%</span></span>")
+        else:
+            _cells.append("<span class='gd3-kpi'><span class='gd3-kpi-l'>내 포트폴리오</span> <b>--</b></span>")
+    else:
+        _cells.append("<span class='gd3-kpi'><span class='gd3-kpi-l'>내 포트폴리오</span> <span style='color:#94a3b8;'>미등록</span></span>")
+
+    # 핵심 신호 2개: GD 바실리 / VIX
+    try:
+        _tm = get_chesley_dashboard_metrics() or {}
+    except Exception:
+        _tm = {}
+    _tv = _tm.get('v') or {}
+    _tvp = _tm.get('vp') or {}
+    if _tv:
+        if _tv.get('active'):
+            _cells.append("<span class='gd3-kpi'><span class='gd3-kpi-l'>🎯 GD 바실리</span> <b style='color:#f6465d;'>바닥 신호</b></span>")
+        else:
+            _cells.append("<span class='gd3-kpi'><span class='gd3-kpi-l'>🎯 GD 바실리</span> <b style='color:#2ecc71;'>정상(관망)</b></span>")
+    if _tvp:
+        _vix = float(_tvp.get('vix', 0) or 0)
+        _vst = str(_tvp.get('vix_status', '') or '')
+        _vcol = '#2ecc71' if '안정' in _vst else ('#f39c12' if '경계' in _vst else '#f6465d')
+        _cells.append(f"<span class='gd3-kpi'><span class='gd3-kpi-l'>😱 VIX</span> <b style='color:{_vcol};'>{_vix:.1f}</b> <span style='color:{_vcol}; font-size:10px;'>{_vst}</span></span>")
+
+    _last_upd = str(quant_time)[11:19] if len(str(quant_time)) >= 19 else str(quant_time)
+    _cells.append(f"<span class='gd3-kpi' style='margin-left:auto;'><span class='gd3-kpi-l'>마지막 갱신</span> <b style='color:#cbd5e1;'>{_last_upd}</b></span>")
+    return "<div class='gd3-topbar-anchor'><span class='gd3-topbar-tag'>📌 시장 요약</span>" + "".join(_cells) + "</div>"
+
+
+_tb_main, _tb_sync, _tb_auto = st.columns([8.4, 1.05, 1.2], vertical_alignment="center")
+with _tb_main:
+    st.markdown(_gd3_topbar_kpis(), unsafe_allow_html=True)
+with _tb_sync:
+    if st.button("🔄 지금 갱신", key="btn_top_force_sync", width="stretch", help="전체 캐시를 초기화하고 최신 데이터를 즉시 동기화합니다."):
+        _gd3_force_sync()
+with _tb_auto:
+    _is_auto_on_tb = bool(st.session_state.get('auto_refresh_enabled', False))
+    if st.button("⚡ 5초 자동 ON" if _is_auto_on_tb else "⚡ 5초 자동 OFF", key="btn_top_auto_toggle", type=("primary" if _is_auto_on_tb else "secondary"), width="stretch", help="5초 자동 새로고침을 켜고 끕니다."):
+        st.session_state['auto_refresh_enabled'] = not _is_auto_on_tb
+        st.rerun()
 
 @st.cache_data(ttl=60)
 def fetch_global_war_room_data():
@@ -5369,7 +5699,7 @@ if _wr_mode == "🌙 야간 워룸":
         <div style="background: linear-gradient(135deg, #101726 0%, #171f30 100%); border: 1px solid #2962ff; border-radius: 8px; padding: 8px 12px; margin-bottom: 8px; font-family: 'malgun gothic', sans-serif;">
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
                 <div style="font-size: 12.5px; font-weight: bold; color: #ffffff;">🌙 야간 글로벌 워룸 (Global War Room) & 익일 시초가 예측 신호등</div>
-                <div style="font-size: 11px; font-weight: bold; color: {fc_color}; background: rgba(255,255,255,0.06); padding: 2px 8px; border-radius: 6px;">{fc_badge}</div>
+                <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap; justify-content: flex-end;">{_gd3_data_badge()}<div style="font-size: 11px; font-weight: bold; color: {fc_color}; background: rgba(255,255,255,0.06); padding: 2px 8px; border-radius: 6px;">{fc_badge}</div></div>
             </div>
             <div style="display: flex; gap: 6px; flex-wrap: wrap;">
                 <div style="flex: 1; min-width: 140px; background: rgba(0,0,0,0.3); border: 1px solid rgba(255,255,255,0.08); border-radius: 6px; padding: 5px 8px;">
@@ -5406,45 +5736,7 @@ try:
 except Exception:
     pass
 
-# ── 🏛️ [체슬리AI 인텔리전스 레이더] 실시간 바실리 / BOD / VIX & 풋콜 / 옵션 Max Pain 대시보드 위젯 ──
-@st.cache_data(ttl=60)
-def get_chesley_dashboard_metrics():
-    try:
-        from telegram_notifier import (
-            check_gd_vasily_signal,
-            check_gd_bod_signal,
-            fetch_vix_and_putcall_indicator,
-            is_option_expiry_week,
-            get_option_max_pain_info
-        )
-        v = check_gd_vasily_signal()
-        b = check_gd_bod_signal()
-        vp = fetch_vix_and_putcall_indicator()
-        is_exp, d_days, exp_date, exp_type = is_option_expiry_week()
-        mp = get_option_max_pain_info()
-        return {
-            'v': v, 'b': b, 'vp': vp,
-            'opt': {
-                'is_exp': is_exp, 'd_days': d_days, 'exp_date': exp_date,
-                'exp_type': exp_type, 'lower': mp.get('lower_band', 6587),
-                'upper': mp.get('upper_band', 6788), 'stance': mp.get('foreign_stance', '가두리 박스권'),
-                'guide_action': mp.get('guide_action', '💡 외인 지수 가두리 밴드 (하단 지지 매수 / 상단 저항 익절)')
-            }
-        }
-    except Exception as _e:
-        print(f"DEBUG: Chesley metrics error: {_e}")
-        return {
-            'v': {'active': False, 'disparity': -0.93, 'rsi': 42.0},
-            'b': {'active': True, 'stage_name': 'BOD 1단계 (공격형 - 눌림목 1차 진입)', 'drawdown': -5.4, 'rsi': 37.0},
-            'vp': {'vix': 14.53, 'vix_val': 14.53, 'vix_status': '안정권 🟢', 'put_call_ratio': 0.72},
-            'opt': {
-                'is_exp': False, 'd_days': 5, 'exp_date': '2026-09-10',
-                'exp_type': '선물·옵션 동시만기일 (쿼드러플 위칭데이 ⚡)', 'lower': 6587,
-                'upper': 6788, 'stance': '가두리 박스권 유도',
-                'guide_action': '💡 외인 지수 가두리 밴드 (하단 지지 매수 / 상단 저항 익절)'
-            }
-        }
-
+# ── 🧭 [통합 카드] 오늘의 시장 판단 (추세 판단 + AI 단기 참고 신호) ──
 try:
     c_metrics = get_chesley_dashboard_metrics()
     if c_metrics:
@@ -5502,59 +5794,115 @@ try:
         opt_guide = mopt.get('guide_action') or "💡 외인 지수 가두리 밴드 (하단 지지 매수 / 상단 저항 익절)"
         opt_tooltip = f"[외국인 옵션 Max Pain 가두리 밴드]\n만기 주간 외국인이 최대 수익을 거두기 위해 지수를 가두어 두는 박스권 구간\n- 하방 지지선: {mopt['lower']:,.0f}pt (이탈 시 외인 방어 매수 유입)\n- 상방 저항선: {mopt['upper']:,.0f}pt (돌파 시 외인 차익 매물 억제)\n- 외인 포지션 스탠스: {mopt.get('stance', '가두리 박스권 유도')}"
         
+        # ── 🤖 AI 시장 해설 (추세 판단 + 단기 신호 종합 → 카드 제목 옆에 표시, 데이터 동일 시 10분 캐시) ──
+        import hashlib as _hl_mod, html as _html_mod
+        _ai_prompt = (
+            "[추세 판단 · 비중 결정용]\n"
+            f"- 국면: {market_regime}\n"
+            f"- KOSPI 현재 {kospi_close:,.2f} / 20일선 {kospi_ma20:,.2f}\n"
+            f"- 권장 비중: 주식 {rec_stock:.0f}% / 현금 {rec_cash:.0f}%\n"
+            f"- 지침: {regime_desc}\n"
+            "[AI 단기 참고 신호]\n"
+            f"- GD 바실리(국내): {mv.get('stage_name', '정상(관망)') if mv.get('active') else '정상(관망)'} / 이격도 {mv.get('disparity', 0):+.1f}% / RSI {mv.get('rsi', 0):.0f} / 가이드: {v_guide.replace('💡 ', '')}\n"
+            f"- GD BOD(미국): {mb.get('stage_name', '정상(관망)') if mb.get('active') else '정상(관망)'} / 고점낙폭 {mb.get('drawdown', 0):.1f}% / RSI {mb.get('rsi', 0):.0f} / 가이드: {b_guide.replace('💡 ', '')}\n"
+            f"- VIX: {float(vix_val):.1f} ({vix_st}) / 풋/콜 비율: {float(pc_ratio):.2f}\n"
+            f"- 옵션 Max Pain: 가두리 밴드 {opt_range} / {mopt.get('stance', '가두리 박스권')} / 만기 {mopt.get('exp_date', '')} ({d_day_str})\n"
+            "[요청] 위 두 판단을 종합해 지금 시장 상황을 1~2문장으로 해설해줘."
+        )
+        try:
+            _ai_key_sig = _hl_mod.md5((_gd3_gemini_key() or '').encode('utf-8')).hexdigest()[:8]
+        except Exception:
+            _ai_key_sig = ''
+        try:
+            _ai_res = get_market_ai_insight(_hl_mod.md5(_ai_prompt.encode('utf-8')).hexdigest(), _ai_prompt, _ai_key_sig) or {}
+        except Exception:
+            _ai_res = {'text': '', 'source': 'error'}
+        _ai_txt = str(_ai_res.get('text', '') or '').strip()
+        if _ai_txt:
+            _ai_label = "🤖 AI 분석" if _ai_res.get('source') == 'ai' else "🤖 자동 요약"
+            _ai_html = _html_mod.escape(_ai_txt)
+        else:
+            _ai_label = "🤖 AI 분석"
+            if _ai_res.get('source') == 'no_key':
+                _ai_html = "<span style='color:#94a3b8;'>Gemini API 키를 등록하면 두 판단을 종합한 AI 해설이 여기에 표시됩니다.</span>"
+            else:
+                _ai_html = "<span style='color:#94a3b8;'>AI 해설을 일시적으로 불러오지 못했습니다. 잠시 후 다시 표시됩니다.</span>"
+
         st.markdown(f"""
         <div style="background: linear-gradient(135deg, #0d1322 0%, #151d30 100%); border: 1px solid #3b82f6; border-radius: 8px; padding: 8px 12px; margin-bottom: 8px; font-family: 'malgun gothic', sans-serif;">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-                <div style="font-size: 12.5px; font-weight: bold; color: #60a5fa; display: flex; align-items: center; gap: 6px;">
-                    🏛️ <span>GD 3.0 × 체슬리AI 특급 인텔리전스 레이더</span>
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px;">
+                <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                    <span style="font-size: 12.5px; font-weight: bold; color: #60a5fa; white-space: nowrap;">🧭 오늘의 시장 판단</span>
+                    {_gd3_data_badge()}
                 </div>
-                <div style="font-size: 10.5px; color: #94a3b8;">
-                    실시간 지수 바닥 & 파생 가두리 밴드 자동 감시 (마우스 호버 시 상세 해설)
+                <div style="flex: 1 1 260px; min-width: 0; font-size: 11px; line-height: 1.4; color: #e2e8f0; background: rgba(96,165,250,0.10); border: 1px solid rgba(96,165,250,0.32); border-radius: 6px; padding: 3px 9px;">
+                    <span style="color: #93c5fd; font-weight: bold;">{_ai_label}</span> {_ai_html}
                 </div>
             </div>
-            <div style="display: flex; gap: 6px; flex-wrap: wrap;">
-                <!-- 1. 바실리 -->
-                <div style="flex: 1; min-width: 220px; background: rgba(0,0,0,0.35); border: 1px solid {v_border}; border-radius: 6px; padding: 6px 10px;" title="{v_tooltip}">
-                    <div style="display: flex; justify-content: space-between; align-items: center;">
-                        <span style="font-size: 11px; color: #94a3b8; font-weight: bold;">🎯 GD 바실리 (국내)</span>
-                        <span style="font-size: 11px;">{v_badge}</span>
-                    </div>
-                    <div style="font-size: 11.5px; color: #f1f5f9; font-weight: bold; margin-top: 2px;">{v_desc}</div>
-                    <div style="font-size: 10px; color: #93c5fd; margin-top: 3px; border-top: 1px solid rgba(255,255,255,0.08); padding-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
-                        {v_guide}
-                    </div>
+            <!-- ① 추세 판단 · 비중 결정용 -->
+            <div style="background: rgba(255,255,255,0.03); border: 1px solid {regime_color}; border-radius: 6px; padding: 6px 10px; margin-bottom: 6px;">
+                <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 4px;">
+                    <span style="font-size: 10.5px; font-weight: bold; color: #f8fafc; background: rgba(255,255,255,0.10); border-radius: 9px; padding: 1px 8px;">① 추세 판단 · 비중 결정용</span>
+                    <span style="font-size: 10.5px; color: {regime_color}; font-weight: bold;">{market_regime} <span style="color:#94a3b8; font-weight:normal;">· KOSPI {kospi_close:,.2f} / 20일선 {kospi_ma20:,.2f}</span></span>
                 </div>
-                <!-- 2. BOD -->
-                <div style="flex: 1; min-width: 220px; background: rgba(0,0,0,0.35); border: 1px solid {b_border}; border-radius: 6px; padding: 6px 10px;" title="{b_tooltip}">
-                    <div style="display: flex; justify-content: space-between; align-items: center;">
-                        <span style="font-size: 11px; color: #94a3b8; font-weight: bold;">🌊 GD BOD (미국)</span>
-                        <span style="font-size: 11px;">{b_badge}</span>
-                    </div>
-                    <div style="font-size: 11.5px; color: #f1f5f9; font-weight: bold; margin-top: 2px;">{b_desc}</div>
-                    <div style="font-size: 10px; color: #93c5fd; margin-top: 3px; border-top: 1px solid rgba(255,255,255,0.08); padding-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
-                        {b_guide}
-                    </div>
+                <div style="display: flex; height: 14px; border-radius: 7px; overflow: hidden; background-color: #333; margin-bottom: 4px;">
+                    <div style="width: {rec_stock}%; background-color: #3498db; display: flex; align-items: center; justify-content: center; color: white; font-size: 9px; font-weight: bold;">주식 {rec_stock:.0f}%</div>
+                    <div style="width: {rec_cash}%; background-color: #e67e22; display: flex; align-items: center; justify-content: center; color: white; font-size: 9px; font-weight: bold;">현금 {rec_cash:.0f}%</div>
                 </div>
-                <!-- 3. VIX & 풋콜 -->
-                <div style="flex: 1; min-width: 220px; background: rgba(0,0,0,0.35); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; padding: 6px 10px;" title="{vp_tooltip}">
-                    <div style="display: flex; justify-content: space-between; align-items: center;">
-                        <span style="font-size: 11px; color: #94a3b8; font-weight: bold;">😱 VIX & 풋콜 심리</span>
-                        <span style="font-size: 11px; color: {vix_col}; font-weight: bold;">VIX {vix_val:.1f} (안정 🟢)</span>
-                    </div>
-                    <div style="font-size: 11.5px; color: #f1f5f9; font-weight: bold; margin-top: 2px;">{vp_desc}</div>
-                    <div style="font-size: 10px; color: #93c5fd; margin-top: 3px; border-top: 1px solid rgba(255,255,255,0.08); padding-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
-                        {vp_guide}
-                    </div>
+                <div style="font-size: 10.5px; color: #93c5fd; line-height: 1.35;">
+                    <strong>지침:</strong> {regime_desc}
                 </div>
-                <!-- 4. 옵션 Max Pain -->
-                <div style="flex: 1; min-width: 220px; background: rgba(0,0,0,0.35); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; padding: 6px 10px;" title="{opt_tooltip}">
-                    <div style="display: flex; justify-content: space-between; align-items: center;">
-                        <span style="font-size: 11px; color: #94a3b8; font-weight: bold;">🏛️ 옵션 Max Pain [{d_day_str}]</span>
-                        <span style="font-size: 10.5px; color: #38bdf8; font-weight: bold;">{mopt['exp_date'][5:]} 만기</span>
+            </div>
+            <!-- ② AI 단기 참고 신호 -->
+            <div style="background: rgba(59,130,246,0.05); border: 1px solid rgba(59,130,246,0.35); border-radius: 6px; padding: 6px 8px;">
+                <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 5px;">
+                    <span style="font-size: 10.5px; font-weight: bold; color: #f8fafc; background: rgba(255,255,255,0.10); border-radius: 9px; padding: 1px 8px;">② AI 단기 참고 신호</span>
+                    <span style="font-size: 10px; color: #94a3b8;">하루~며칠 타이밍 참고 (비중 결정 아님)</span>
+                </div>
+                <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+                    <!-- 1. 바실리 -->
+                    <div style="flex: 1; min-width: 220px; background: rgba(0,0,0,0.35); border: 1px solid {v_border}; border-radius: 6px; padding: 6px 10px;" title="{v_tooltip}">
+                        <div style="display: flex; justify-content: space-between; align-items: center;">
+                            <span style="font-size: 11px; color: #94a3b8; font-weight: bold;">🎯 GD 바실리 (국내)</span>
+                            <span style="font-size: 11px;">{v_badge}</span>
+                        </div>
+                        <div style="font-size: 11.5px; color: #f1f5f9; font-weight: bold; margin-top: 2px;">{v_desc}</div>
+                        <div style="font-size: 10px; color: #93c5fd; margin-top: 3px; border-top: 1px solid rgba(255,255,255,0.08); padding-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
+                            {v_guide}
+                        </div>
                     </div>
-                    <div style="font-size: 11.5px; color: #f1f5f9; font-weight: bold; margin-top: 2px;">가두리 밴드: <span style="color:#fbbf24;">{opt_range}</span></div>
-                    <div style="font-size: 10px; color: #93c5fd; margin-top: 3px; border-top: 1px solid rgba(255,255,255,0.08); padding-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
-                        {opt_guide}
+                    <!-- 2. BOD -->
+                    <div style="flex: 1; min-width: 220px; background: rgba(0,0,0,0.35); border: 1px solid {b_border}; border-radius: 6px; padding: 6px 10px;" title="{b_tooltip}">
+                        <div style="display: flex; justify-content: space-between; align-items: center;">
+                            <span style="font-size: 11px; color: #94a3b8; font-weight: bold;">🌊 GD BOD (미국)</span>
+                            <span style="font-size: 11px;">{b_badge}</span>
+                        </div>
+                        <div style="font-size: 11.5px; color: #f1f5f9; font-weight: bold; margin-top: 2px;">{b_desc}</div>
+                        <div style="font-size: 10px; color: #93c5fd; margin-top: 3px; border-top: 1px solid rgba(255,255,255,0.08); padding-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
+                            {b_guide}
+                        </div>
+                    </div>
+                    <!-- 3. VIX & 풋콜 -->
+                    <div style="flex: 1; min-width: 220px; background: rgba(0,0,0,0.35); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; padding: 6px 10px;" title="{vp_tooltip}">
+                        <div style="display: flex; justify-content: space-between; align-items: center;">
+                            <span style="font-size: 11px; color: #94a3b8; font-weight: bold;">😱 VIX & 풋콜 심리</span>
+                            <span style="font-size: 11px; color: {vix_col}; font-weight: bold;">VIX {vix_val:.1f} ({vix_st})</span>
+                        </div>
+                        <div style="font-size: 11.5px; color: #f1f5f9; font-weight: bold; margin-top: 2px;">{vp_desc}</div>
+                        <div style="font-size: 10px; color: #93c5fd; margin-top: 3px; border-top: 1px solid rgba(255,255,255,0.08); padding-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
+                            {vp_guide}
+                        </div>
+                    </div>
+                    <!-- 4. 옵션 Max Pain -->
+                    <div style="flex: 1; min-width: 220px; background: rgba(0,0,0,0.35); border: 1px solid rgba(255,255,255,0.1); border-radius: 6px; padding: 6px 10px;" title="{opt_tooltip}">
+                        <div style="display: flex; justify-content: space-between; align-items: center;">
+                            <span style="font-size: 11px; color: #94a3b8; font-weight: bold;">🏛️ 옵션 Max Pain [{d_day_str}]</span>
+                            <span style="font-size: 10.5px; color: #38bdf8; font-weight: bold;">{mopt['exp_date'][5:]} 만기</span>
+                        </div>
+                        <div style="font-size: 11.5px; color: #f1f5f9; font-weight: bold; margin-top: 2px;">가두리 밴드: <span style="color:#fbbf24;">{opt_range}</span></div>
+                        <div style="font-size: 10px; color: #93c5fd; margin-top: 3px; border-top: 1px solid rgba(255,255,255,0.08); padding-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
+                            {opt_guide}
+                        </div>
                     </div>
                 </div>
             </div>
@@ -5579,8 +5927,8 @@ with col_mid:
         # 실시간 외국인/기관 수급 조회 (tuple로 변환하여 캐시 키 안정화)
         realtime_sup = fetch_stock_realtime_investors(tuple(sorted(df1['Code'].tolist())))
         
-        # 수급 포착 타이틀 (최신 수급에 집중하여 깔끔하게 렌더링)
-        st.markdown("##### 📊 수급 포착 (외/기/프)")
+        # 종목별 수급 상위 타이틀 (좌측 제목 + 우측 기준 시각·장 상태 배지)
+        st.markdown(_gd3_head_html("📊 종목별 수급 상위 (외/기·프)"), unsafe_allow_html=True)
 
         # 실시간 시세 반영을 위해 기존 df_hd에 들어있던 시세 관련 과거 컬럼 제거
         df1 = df1.drop(columns=['ChagesRatio', 'Current_Price', 'Close', 'Price', 'Volume', 'Trade_Volume'], errors='ignore')
@@ -5713,7 +6061,7 @@ with col_mid:
         handle_chart_click(ev_p1)
 # ── [Panel 2] Quant Buy TOP 10 (Horizontal Bar) ─────────────
 with col_mid:
-    st.markdown(f"##### 🎯 Quant Buy TOP 10 ({q_sort_by})")
+    st.markdown(_gd3_head_html(f"🎯 Quant Buy TOP 10 ({q_sort_by})"), unsafe_allow_html=True)
     fig_p2 = go.Figure()
     x_val = pd.Series(dtype=float)  # NameError 방지: df_q 비어있을 때 기본값
     if not df_q_filtered.empty and 'Total_Score' in df_q_filtered.columns:
@@ -5837,7 +6185,7 @@ with col_mid:
 
 # ── [Panel 3] 거래대금 리더 (Horizontal Bar) ─────────────────
 with col_right:
-    st.markdown("##### 🔥 거래대금 리더 (12)")
+    st.markdown(_gd3_head_html("🔥 거래대금 리더 (12)"), unsafe_allow_html=True)
     fig_p3 = go.Figure()
     df3 = pd.DataFrame()  # NameError 방지: df_m 비어있을 때 기본값
     if not df_m_filtered.empty and 'Amount' in df_m_filtered.columns:
@@ -5941,7 +6289,7 @@ with col_right:
 
 # ── [Panel 4] 시장 요약 테이블 ──────────────────────────────
 with col_left:
-    st.markdown("##### 📉 시장 요약")
+    st.markdown(_gd3_head_html("📉 시장 요약"), unsafe_allow_html=True)
     fig_p4 = go.Figure()
     
     # ── 실시간 시장 수급 및 지수 오버레이 (0.05초 즉시 반영) ──
@@ -6068,10 +6416,10 @@ with col_left:
     </style>""", unsafe_allow_html=True)
 
     # ── [2줄 반응형 컨트롤바: 태블릿/모바일/PC 완벽 정렬] ──
-    # 1행: 왼쪽 타이틀 '📈 수급 현황' (절대 줄바꿈 안 됨) + 오른쪽 시장 선택 '코스피 / 코스닥'
+    # 1행: 왼쪽 타이틀 '📈 시장 지수·선물 추이' (절대 줄바꿈 안 됨) + 오른쪽 시장 선택 '코스피 / 코스닥'
     c_p5_t, c_p5_mkt = st.columns([1.1, 1.0])
     with c_p5_t:
-        st.markdown("##### 📈 수급 현황")
+        st.markdown(_gd3_head_html("📈 시장 지수·선물 추이"), unsafe_allow_html=True)
     with c_p5_mkt:
         if st.session_state.get('p5_market_tab') in ["코스피 수급", "코스닥 수급"]:
             st.session_state['p5_market_tab'] = '코스피' if '코스피' in st.session_state['p5_market_tab'] else '코스닥'
@@ -6599,7 +6947,7 @@ with col_left:
 
 # ── [Panel 6] 상승률 리더 (Horizontal Bar) ───────────────────
 with col_right:
-    st.markdown("##### 🚀 상승률 리더 (12)")
+    st.markdown(_gd3_head_html("🚀 상승률 리더 (12)"), unsafe_allow_html=True)
     fig_p6 = go.Figure()
     df6 = pd.DataFrame()  # NameError 방지: df_m 비어있을 때 기본값
     if not df_m_filtered.empty and 'ChagesRatio' in df_m_filtered.columns:
