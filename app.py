@@ -5134,6 +5134,106 @@ if _search_q:
 
 portfolio = load_portfolio()
 
+# ── 💼 실전 포트폴리오 / 관심종목 관리 사이드바 UI ──
+st.sidebar.markdown('---')
+st.sidebar.markdown('### 💼 실전 포트폴리오 · 관심종목 관리')
+st.sidebar.caption('새 종목은 위 🔍 종목 검색에서 선택한 뒤, 매수 평단가와 수량을 입력해 등록하세요.')
+
+# 1. 관리할 종목 선택 드롭다운 (현재 분석 종목 및 보유/관심 종목 즉시 선택)
+_active_sel_code = str(st.session_state.get('sel_code', '005930')).zfill(6)
+_active_sel_name = st.session_state.get('sel_name', '삼성전자')
+
+_port_options = [f"🎯 현재 분석: {_active_sel_name} ({_active_sel_code})"]
+for p_c, p_i in portfolio.items():
+    p_c_str = str(p_c).zfill(6)
+    p_nm = p_i.get('name', p_c_str) if isinstance(p_i, dict) else str(p_c_str)
+    opt_str = f"💼 {p_nm} ({p_c_str})"
+    if opt_str not in _port_options and p_c_str != _active_sel_code:
+        _port_options.append(opt_str)
+
+selected_port_target = st.sidebar.selectbox(
+    "관리할 종목 선택",
+    options=_port_options,
+    index=0,
+    key="sb_port_target_selector"
+)
+
+# 종목 코드 및 이름 파싱
+if "(" in selected_port_target and ")" in selected_port_target:
+    _target_code = selected_port_target.split("(")[-1].replace(")", "").strip().zfill(6)
+    if "🎯 현재 분석: " in selected_port_target:
+        _target_name = selected_port_target.replace("🎯 현재 분석: ", "").split("(")[0].strip()
+    elif "💼 " in selected_port_target:
+        _target_name = selected_port_target.replace("💼 ", "").split("(")[0].strip()
+    else:
+        _target_name = _target_code
+else:
+    _target_code = _active_sel_code
+    _target_name = _active_sel_name
+
+_target_last_close = 0.0
+if 'df_m' in globals() and df_m is not None and not df_m.empty and 'Code' in df_m.columns:
+    _m_match = df_m[df_m['Code'].astype(str).str.zfill(6) == _target_code]
+    if not _m_match.empty:
+        try:
+            _target_last_close = float(_m_match.iloc[0]['Close'])
+        except Exception:
+            _target_last_close = 0.0
+
+is_held = _target_code in portfolio
+held_info = portfolio.get(_target_code, {"entry_price": _target_last_close, "qty": 0.0})
+if not isinstance(held_info, dict):
+    held_info = {"entry_price": _target_last_close, "qty": 0.0}
+
+# 평단가 및 수량 입력란
+col_p1, col_p2 = st.sidebar.columns(2)
+with col_p1:
+    input_price = st.number_input(
+        "매수 평단가 (원)",
+        min_value=0.0,
+        value=float(held_info.get("entry_price", _target_last_close) or 0.0),
+        step=100.0,
+        key=f"port_input_price_{_target_code}"
+    )
+with col_p2:
+    input_qty = st.number_input(
+        "보유 수량 (주)",
+        min_value=0.0,
+        value=float(held_info.get("qty", 0.0) or 0.0),
+        step=1.0,
+        key=f"port_input_qty_{_target_code}"
+    )
+
+# 등록/수정/삭제 버튼
+col_btn1, col_btn2 = st.sidebar.columns(2)
+with col_btn1:
+    if st.button("➕ 등록/수정", width='stretch', key=f"btn_port_save_{_target_code}"):
+        if input_price > 0 and input_qty > 0:
+            portfolio[_target_code] = {
+                "name": _target_name,
+                "entry_price": float(input_price),
+                "qty": float(input_qty),
+                "stop_loss": round(float(input_price) * 0.97, 0)
+            }
+            save_portfolio(portfolio)
+            st.session_state[f"port_input_price_{_target_code}"] = float(input_price)
+            st.session_state[f"port_input_qty_{_target_code}"] = float(input_qty)
+            st.toast(f"💼 {_target_name} ({input_qty:.0f}주) 저장 완료!", icon="✅")
+            st.rerun()
+        else:
+            st.warning("가격과 수량을 입력해주세요.")
+with col_btn2:
+    if is_held:
+        if st.button("🗑️ 삭제", width='stretch', key=f"btn_port_del_{_target_code}"):
+            del portfolio[_target_code]
+            save_portfolio(portfolio)
+            st.session_state.pop(f"port_input_price_{_target_code}", None)
+            st.session_state.pop(f"port_input_qty_{_target_code}", None)
+            st.toast(f"🗑️ {_target_name} 삭제 완료", icon="✅")
+            st.rerun()
+    else:
+        st.button("🗑️ 삭제", width='stretch', disabled=True, key=f"btn_port_del_dis_{_target_code}")
+
 st.sidebar.markdown('---')
 st.sidebar.markdown('### 🤖 Gemini 투자 어드바이저')
 st.sidebar.caption('대시보드 질문뿐만 아니라 **"현재 종목을 사야 할지, 팔아야 할지, 목표가는 얼마인지"** 실시간으로 자유롭게 질문하세요.')
