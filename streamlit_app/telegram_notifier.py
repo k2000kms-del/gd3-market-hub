@@ -4200,7 +4200,7 @@ def notify_external_channel_alert(
 
 def make_aggregated_briefing_keyboard() -> dict:
     """취합 브리핑 전용 스마트 원클릭 인라인 키보드 (대시보드 바로가기)"""
-    dash_url = "https://gd3-market-hub.streamlit.app"
+    dash_url = "https://k2000kms-del-gd3-market-hub-app-i8p7ky.streamlit.app"
     return {
         "inline_keyboard": [
             [
